@@ -117,7 +117,6 @@ except Exception as _e:  # pragma: no cover
 # only need to last until the next arrival overwrites them.
 BOARD_DIR = Path(__file__).parent / "static" / "board"
 BOARD_DIR.mkdir(parents=True, exist_ok=True)
-app.mount("/board", StaticFiles(directory=BOARD_DIR), name="board")
 BOARD_UPLOAD_TOKEN = os.environ.get("BOARD_UPLOAD_TOKEN", "")
 
 
@@ -141,6 +140,12 @@ async def upload_board_file(
         raise HTTPException(status_code=413, detail="File too large (max 20 MB)")
     dest.write_bytes(data)
     return {"url": f"/board/{name}", "filename": name}
+
+
+# Mount AFTER the POST endpoint above, so POST /board/upload reaches the
+# endpoint instead of the static-files handler (which only allows GET
+# and would answer 405).
+app.mount("/board", StaticFiles(directory=BOARD_DIR), name="board")
 
 
 DATA_DIR = Path(__file__).parent / "data"
