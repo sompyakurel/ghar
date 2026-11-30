@@ -1,5 +1,8 @@
-fly.toml
-.git/
+venv/
 __pycache__/
-.envrc
+*.pyc
+.git/
+.env
+*.db
+.DS_Store
 .venv/
