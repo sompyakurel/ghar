@@ -189,7 +189,7 @@ def load_pack(pack_id: str) -> ContentPack:
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "version": "staging-1"}
 
 
 # Public web pages: the App Store listing links a live Privacy Policy URL
