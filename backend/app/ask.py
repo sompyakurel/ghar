@@ -54,6 +54,7 @@ from pydantic import BaseModel, Field
 
 from .accounts import (
     _db,
+    _effective_unlocked,
     _parent_from_session,
     _child_of_parent,
     _rate_limit_hit,
@@ -329,13 +330,12 @@ class AskIn(BaseModel):
 
 def _daily_cap(conn, parent) -> int:
     """The one seam where the daily cap is chosen. Families who bought
-    the $7.99 unlock (parents.unlocked, set only by the verified
-    Stripe webhook) get PREMIUM_PER_DAY; everyone else FREE_PER_DAY."""
-    try:
-        unlocked = parent["unlocked"] if "unlocked" in parent.keys() else 0
-    except Exception:
-        unlocked = 0
-    return PREMIUM_PER_DAY if unlocked else FREE_PER_DAY
+    the $7.99 unlock on either rail — Stripe (parents.unlocked, set
+    only by the verified Stripe webhook) or Apple (parents.unlocked_apple,
+    set only by the verified StoreKit 2 claim) — get PREMIUM_PER_DAY;
+    everyone else FREE_PER_DAY."""
+    effective, _, _ = _effective_unlocked(parent)
+    return PREMIUM_PER_DAY if effective else FREE_PER_DAY
 
 
 def _used_today(conn, child_id: str, day: str) -> int:

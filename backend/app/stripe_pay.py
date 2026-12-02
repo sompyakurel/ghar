@@ -67,7 +67,7 @@ def _unlock_from_session(obj):
         conn.execute(
             "UPDATE parents SET unlocked = 1, unlocked_at = ?, "
             "stripe_customer_id = ?, stripe_session_id = ?, "
-            "stripe_payment_intent = ? WHERE id = ?",
+            "stripe_payment_intent = ?, stripe_revoked_at = NULL WHERE id = ?",
             (time.time(), obj.get("customer", ""), obj.get("id", ""),
              obj.get("payment_intent", ""), parent_id),
         )
@@ -96,7 +96,8 @@ def _revoke(payment_intent, customer, why):
             ).fetchone()
         if row:
             conn.execute(
-                "UPDATE parents SET unlocked = 0 WHERE id = ?", (row["id"],)
+                "UPDATE parents SET unlocked = 0, stripe_revoked_at = ? WHERE id = ?",
+                (time.time(), row["id"]),
             )
             conn.commit()
             print(f"[stripe webhook] {why} — revoked unlock parent={row['id']}")

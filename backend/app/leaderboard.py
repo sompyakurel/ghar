@@ -94,6 +94,19 @@ def _db() -> sqlite3.Connection:
         """CREATE TABLE IF NOT EXISTS score_post_log (
                ip TEXT NOT NULL, created_at REAL NOT NULL)"""
     )
+    # Blocks (added 2026-12-02, Ghar 1.1 Phase 2, UGC safeguards): a
+    # signed-in parent hides a nickname from their own board view.
+    # Scoped by group — a nickname only exists inside one group.
+    # The app UI and the report queue are Phase 4; this is the table
+    # plus the read-side filter plus the block/unblock endpoints.
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS blocks (
+               blocker_parent_id TEXT NOT NULL,
+               group_code TEXT NOT NULL,
+               blocked_nickname TEXT NOT NULL,
+               created_at REAL NOT NULL,
+               PRIMARY KEY (blocker_parent_id, group_code, blocked_nickname))"""
+    )
     # Migration: group display name (added 2026-10-19).
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(groups)").fetchall()]
     if "name" not in cols:
@@ -624,21 +637,81 @@ def delete_score(code: str, nickname: str, request: Request):
         conn.close()
 
 
+class BlockIn(BaseModel):
+    nickname: str = Field(..., min_length=1, max_length=20)
+
+
+@router.post("/{code}/block")
+def block_nickname(code: str, body: BlockIn, request: Request):
+    """Block a nickname in this group: the signed-in parent stops
+    seeing that player's row (and their reactions) on every device.
+    Phase 2 of the 1.1 sync — the app UI and the report queue are
+    Phase 4. Requires a parent session; anonymous callers get 401."""
+    conn = _db()
+    try:
+        parent = _parent_from_session(conn, request)
+        nick = body.nickname.strip()
+        if not nick:
+            raise HTTPException(status_code=400, detail="Nickname is required")
+        conn.execute(
+            "INSERT OR IGNORE INTO blocks "
+            "(blocker_parent_id, group_code, blocked_nickname, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (parent["id"], code.strip().upper(), nick, time.time()),
+        )
+        conn.commit()
+        return {"ok": True, "blocked": nick}
+    finally:
+        conn.close()
+
+
+@router.delete("/{code}/block")
+def unblock_nickname(code: str, nickname: str, request: Request):
+    """Undo a block."""
+    conn = _db()
+    try:
+        parent = _parent_from_session(conn, request)
+        conn.execute(
+            "DELETE FROM blocks WHERE blocker_parent_id = ? AND group_code = ? "
+            "AND blocked_nickname = ?",
+            (parent["id"], code.strip().upper(), nickname.strip()),
+        )
+        conn.commit()
+        return {"ok": True}
+    finally:
+        conn.close()
+
+
 @router.get("/{code}")
-def get_rankings(code: str):
+def get_rankings(code: str, request: Request):
     """Raw stats for every player in the group, XP-desc. The app sorts
-    into the XP / Streak / Quiz / Missions boards client-side."""
+    into the XP / Streak / Quiz / Missions boards client-side.
+    A signed-in parent never sees nicknames they blocked (blocks
+    table) — everyone else, including anonymous readers, sees the
+    full board."""
     code = code.strip().upper()
     conn = _db()
     try:
         group = conn.execute("SELECT name FROM groups WHERE code = ?", (code,)).fetchone()
         if not group:
             raise HTTPException(status_code=404, detail="Group code not found")
+        parent = _optional_parent(conn, request)
+        blocked = set()
+        if parent is not None:
+            blocked = {
+                r["blocked_nickname"]
+                for r in conn.execute(
+                    "SELECT blocked_nickname FROM blocks "
+                    "WHERE blocker_parent_id = ? AND group_code = ?",
+                    (parent["id"], code),
+                ).fetchall()
+            }
         rows = conn.execute(
             """SELECT nickname, xp, quiz_streak_best, quiz_correct_total, missions_done, updated_at
                FROM scores WHERE group_code = ? ORDER BY xp DESC""",
             (code,),
         ).fetchall()
+        rows = [r for r in rows if r["nickname"] not in blocked]
         rec_rows = conn.execute(
             "SELECT to_nickname, sticker, COUNT(*) AS n FROM reactions"
             " WHERE group_code = ? AND created_at > ?"

@@ -253,6 +253,31 @@ def _db() -> sqlite3.Connection:
         conn.execute("ALTER TABLE parents ADD COLUMN stripe_session_id TEXT")
     if "stripe_payment_intent" not in pcols:
         conn.execute("ALTER TABLE parents ADD COLUMN stripe_payment_intent TEXT")
+    # Migration: Apple one-time unlock (added 2026-12-02, Ghar 1.1 Phase 2).
+    # unlocked_apple=1 means this family bought the $7.99 in-app purchase
+    # (StoreKit 2), set only by the verified /accounts/apple-claim or by
+    # an App Store Server Notification (REFUND_REVERSED reinstates it).
+    # The effective unlock is unlocked OR unlocked_apple; a refund on one
+    # rail revokes ONLY that rail. apple_* ids are kept for support
+    # lookups and for matching a notification to the family it came
+    # from; app_account_token is the StoreKit appAccountToken UUID the
+    # app attaches at purchase (Phase 4 binds it to the parent).
+    if "unlocked_apple" not in pcols:
+        conn.execute("ALTER TABLE parents ADD COLUMN unlocked_apple INTEGER NOT NULL DEFAULT 0")
+    if "apple_original_transaction_id" not in pcols:
+        conn.execute("ALTER TABLE parents ADD COLUMN apple_original_transaction_id TEXT")
+    if "apple_transaction_id" not in pcols:
+        conn.execute("ALTER TABLE parents ADD COLUMN apple_transaction_id TEXT")
+    if "apple_unlocked_at" not in pcols:
+        conn.execute("ALTER TABLE parents ADD COLUMN apple_unlocked_at REAL")
+    if "apple_environment" not in pcols:
+        conn.execute("ALTER TABLE parents ADD COLUMN apple_environment TEXT")
+    if "app_account_token" not in pcols:
+        conn.execute("ALTER TABLE parents ADD COLUMN app_account_token TEXT")
+    if "apple_revoked_at" not in pcols:
+        conn.execute("ALTER TABLE parents ADD COLUMN apple_revoked_at REAL")
+    if "stripe_revoked_at" not in pcols:
+        conn.execute("ALTER TABLE parents ADD COLUMN stripe_revoked_at REAL")
     # Migration: certificate award date (added with the per-account cert).
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(children)").fetchall()]
     if "cert_earned_at" not in cols:
@@ -678,6 +703,22 @@ def _slide_session(conn: sqlite3.Connection, token_hash: str, created_at: float,
         conn.commit()
 
 
+def _effective_unlocked(parent):
+    """(effective, stripe, apple) unlock state for a parent row.
+    Effective = Stripe rail OR Apple rail (Ghar 1.1 Phase 2). Defensive
+    about missing columns — a row read before the Apple migration ran
+    has no unlocked_apple key yet."""
+    try:
+        stripe = bool(parent["unlocked"]) if "unlocked" in parent.keys() else False
+    except Exception:
+        stripe = False
+    try:
+        apple = bool(parent["unlocked_apple"]) if "unlocked_apple" in parent.keys() else False
+    except Exception:
+        apple = False
+    return (stripe or apple, stripe, apple)
+
+
 def _parent_from_session(conn: sqlite3.Connection, request: Request) -> sqlite3.Row:
     """Resolve the Bearer session token to a parent row. 401/expired otherwise."""
     auth = request.headers.get("authorization", "")
@@ -1048,10 +1089,14 @@ def me(request: Request):
             "SELECT id, name, xp, quiz_free_used FROM children WHERE parent_id = ? ORDER BY created_at",
             (parent["id"],),
         ).fetchall()
+        effective, stripe, apple = _effective_unlocked(parent)
         return {
             "email": parent["email"],
-            "unlocked": bool(parent["unlocked"]) if "unlocked" in parent.keys() else False,
+            "unlocked": effective,
+            "unlocked_stripe": stripe,
+            "unlocked_apple": apple,
             "unlocked_at": parent["unlocked_at"] if "unlocked_at" in parent.keys() else None,
+            "apple_unlocked_at": parent["apple_unlocked_at"] if "apple_unlocked_at" in parent.keys() else None,
             "digest_opt_in": bool(parent["digest_opt_in"]) if "digest_opt_in" in parent.keys() else False,
             "children": [
                 {"id": k["id"], "name": k["name"], "xp": k["xp"], "quiz_free_used": k["quiz_free_used"]}
@@ -1100,7 +1145,11 @@ def me_overview(request: Request):
             except Exception:
                 entry[key] = {}
         children.append(entry)
-    return {"email": base["email"], "unlocked": base.get("unlocked", False), "digest_opt_in": base.get("digest_opt_in", False), "children": children}
+    return {"email": base["email"], "unlocked": base.get("unlocked", False),
+            "unlocked_stripe": base.get("unlocked_stripe", False),
+            "unlocked_apple": base.get("unlocked_apple", False),
+            "apple_unlocked_at": base.get("apple_unlocked_at"),
+            "digest_opt_in": base.get("digest_opt_in", False), "children": children}
 
 
 @router.post("/checkout")
@@ -1119,7 +1168,7 @@ def create_checkout_session(request: Request):
         secret_key = _stripe_secret_key()
         if not secret_key:
             raise HTTPException(status_code=503, detail="Payments are not configured yet")
-        if parent["unlocked"]:
+        if _effective_unlocked(parent)[0]:
             raise HTTPException(status_code=409, detail="This family is already unlocked")
         stripe.api_key = secret_key
         try:
