@@ -383,6 +383,29 @@ def submit_score(s: ScoreIn, request: Request):
             total_v = min(total_v, base_total + 100)
             missions_v = min(missions_v, base_missions + 25)
             day_v = min(day_v, base_day + 7)
+        # Server-authoritative daily streak (2026-12-02): the board's
+        # day streak should reflect the child's real streak from the
+        # server's own streaks table, not only what the client posts.
+        # The app's local streak can lag (or sit at 0 after a reinstall
+        # / before the sync runs) while the server already holds the
+        # true count. Look the player up by their leaderboard identity
+        # (group + nickname -> child) and take the max. Players without
+        # an identity keep whatever was posted. A lookup failure must
+        # never block the score post.
+        try:
+            ident = conn.execute(
+                "SELECT child_id FROM leaderboard_identity WHERE group_code = ? AND nickname = ? COLLATE NOCASE",
+                (group_code, nickname),
+            ).fetchone()
+            if ident:
+                srow = conn.execute(
+                    "SELECT count FROM streaks WHERE child_id = ?",
+                    (ident["child_id"],),
+                ).fetchone()
+                if srow and srow["count"] is not None:
+                    day_v = max(day_v, srow["count"])
+        except Exception:
+            pass
         _league_sync(conn, group_code)
         conn.execute(
             """INSERT INTO scores
