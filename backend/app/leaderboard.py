@@ -124,6 +124,7 @@ def _db() -> sqlite3.Connection:
                quiz_streak_best INTEGER NOT NULL DEFAULT 0,
                quiz_correct_total INTEGER NOT NULL DEFAULT 0,
                missions_done INTEGER NOT NULL DEFAULT 0,
+               day_streak INTEGER NOT NULL DEFAULT 0,
                updated_at REAL NOT NULL,
                PRIMARY KEY (group_code, nickname),
                FOREIGN KEY (group_code) REFERENCES groups(code))"""
@@ -134,6 +135,11 @@ def _db() -> sqlite3.Connection:
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(scores)").fetchall()]
     if "parent_id" not in cols:
         conn.execute("ALTER TABLE scores ADD COLUMN parent_id TEXT")
+    # Migration: daily streak (added 2026-12-02). The player's current
+    # consecutive-days streak, so the board can rank by it. Older rows
+    # default to 0 and pick it up on the next score post.
+    if "day_streak" not in cols:
+        conn.execute("ALTER TABLE scores ADD COLUMN day_streak INTEGER NOT NULL DEFAULT 0")
     # Reaction stickers (website, 2026-11-13): one row per sticker sent.
     # The day column is the Eastern calendar day, for the daily cap.
     conn.execute(
@@ -218,6 +224,9 @@ class ScoreIn(BaseModel):
     quiz_streak_best: int = Field(0, ge=0, le=100000)
     quiz_correct_total: int = Field(0, ge=0, le=1000000)
     missions_done: int = Field(0, ge=0, le=100000)
+    # Current consecutive-days streak (daily streak), so the board can
+    # rank by it. The app posts the synced streak count.
+    day_streak: int = Field(0, ge=0, le=100000)
 
 
 _LAST_CLEANUP = 0.0
@@ -338,7 +347,7 @@ def submit_score(s: ScoreIn, request: Request):
         conn.execute("INSERT INTO score_post_log (ip, created_at) VALUES (?, ?)", (ip, time.time()))
         conn.commit()
         existing = conn.execute(
-            "SELECT nickname, parent_id, xp, quiz_streak_best, quiz_correct_total, missions_done"
+            "SELECT nickname, parent_id, xp, quiz_streak_best, quiz_correct_total, missions_done, day_streak"
             " FROM scores WHERE group_code = ? AND nickname = ? COLLATE NOCASE",
             (group_code, nickname),
         ).fetchone()
@@ -354,8 +363,8 @@ def submit_score(s: ScoreIn, request: Request):
             # One board holds at most 50 players (audit H2): stops a
             # code-holder burying a real board under fake nicknames.
             raise HTTPException(status_code=422, detail="This group is full — ask a grown-up to make a new one.")
-        xp_v, streak_v, total_v, missions_v = (
-            s.xp, s.quiz_streak_best, s.quiz_correct_total, s.missions_done)
+        xp_v, streak_v, total_v, missions_v, day_v = (
+            s.xp, s.quiz_streak_best, s.quiz_correct_total, s.missions_done, s.day_streak)
         if parent_id is None:
             # Anonymous posts move an UNOWNED row only in small steps
             # (audit H2). Merges are MAX-only and permanent, so one
@@ -368,24 +377,27 @@ def submit_score(s: ScoreIn, request: Request):
             base_streak = existing["quiz_streak_best"] if existing else 0
             base_total = existing["quiz_correct_total"] if existing else 0
             base_missions = existing["missions_done"] if existing else 0
+            base_day = existing["day_streak"] if existing else 0
             xp_v = min(xp_v, base_xp + 250)
             streak_v = min(streak_v, base_streak + 10)
             total_v = min(total_v, base_total + 100)
             missions_v = min(missions_v, base_missions + 25)
+            day_v = min(day_v, base_day + 7)
         _league_sync(conn, group_code)
         conn.execute(
             """INSERT INTO scores
-                 (group_code, nickname, xp, quiz_streak_best, quiz_correct_total, missions_done, updated_at, parent_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 (group_code, nickname, xp, quiz_streak_best, quiz_correct_total, missions_done, day_streak, updated_at, parent_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(group_code, nickname) DO UPDATE SET
                  xp = MAX(scores.xp, excluded.xp),
                  quiz_streak_best = MAX(scores.quiz_streak_best, excluded.quiz_streak_best),
                  quiz_correct_total = MAX(scores.quiz_correct_total, excluded.quiz_correct_total),
                  missions_done = MAX(scores.missions_done, excluded.missions_done),
+                 day_streak = MAX(scores.day_streak, excluded.day_streak),
                  updated_at = excluded.updated_at,
                  parent_id = COALESCE(scores.parent_id, excluded.parent_id)""",
             (group_code, nickname, xp_v, streak_v,
-             total_v, missions_v, time.time(), parent_id),
+             total_v, missions_v, day_v, time.time(), parent_id),
         )
         conn.execute(
             "INSERT OR IGNORE INTO league_state (group_code, nickname, tier, week_start, xp_baseline)"
@@ -707,7 +719,7 @@ def get_rankings(code: str, request: Request):
                 ).fetchall()
             }
         rows = conn.execute(
-            """SELECT nickname, xp, quiz_streak_best, quiz_correct_total, missions_done, updated_at
+            """SELECT nickname, xp, quiz_streak_best, quiz_correct_total, missions_done, day_streak, updated_at
                FROM scores WHERE group_code = ? ORDER BY xp DESC""",
             (code,),
         ).fetchall()
@@ -732,6 +744,7 @@ def get_rankings(code: str, request: Request):
                     "quiz_streak_best": r["quiz_streak_best"],
                     "quiz_correct_total": r["quiz_correct_total"],
                     "missions_done": r["missions_done"],
+                    "day_streak": r["day_streak"],
                     "reactions": received.get(r["nickname"], {}),
                     "league": {
                         "tier": LEAGUES[league_map.get(r["nickname"], (0, 0))[0]],
