@@ -147,7 +147,7 @@ check("writing box granted once, count stays 1", r.json()["boxes_granted"] == ["
 
 print("== Suga: taught words + fed date ==")
 r = client.get(f"{baseA}/suga", headers=auth(tokA))
-check("GET suga empty", r.json() == {"taught": [], "fed_date": "", "fed_count": 0}, r.text)
+check("GET suga empty", r.json() == {"taught": [], "fed_date": "", "fed_count": 0, "name": ""}, r.text)
 r = client.post(f"{baseA}/suga", json={"word_id": "namaste"}, headers=auth(tokA))
 r = client.post(f"{baseA}/suga", json={"word_id": "namaste"}, headers=auth(tokA))
 r = client.post(f"{baseA}/suga", json={"fed_date": "2026-11-09"}, headers=auth(tokA))
@@ -162,7 +162,7 @@ check("POST suga bad fed_date -> 422", r.status_code == 422, f"got {r.status_cod
 
 print("== My Ghar: partial updates don't wipe ==")
 r = client.get(f"{baseA}/myghar", headers=auth(tokA))
-check("GET myghar empty", r.json() == {"dog_name": "", "house_name": "", "layout": {}}, r.text)
+check("GET myghar empty", r.json() == {"dog_name": "", "house_name": "", "layout": {}, "bones": 0, "free_used": 0, "set_bonuses_json": "[]", "level_claimed_json": "0", "stored_json": "{}"}, r.text)
 r = client.post(f"{baseA}/myghar", json={"dog_name": "Bhunte", "layout_json": '{"tulsi": [0.2, 0.5]}'}, headers=auth(tokA))
 check("POST myghar -> 200", r.status_code == 200, r.text)
 r = client.post(f"{baseA}/myghar", json={"house_name": "Pyakurel House"}, headers=auth(tokA))
@@ -183,8 +183,15 @@ r = client.get(f"{baseA}/games", headers=auth(tokA))
 check("balloon same day keeps max paid 2", r.json()["daily"]["balloon"]["paid"] == 2, r.text)
 r = client.post(f"{baseA}/games", json={"game": "balloon", "day": "2026-11-10", "paid": 1, "xp_today": 2}, headers=auth(tokA))
 r = client.get(f"{baseA}/games", headers=auth(tokA))
-check("balloon new day resets to paid 1", r.json()["daily"]["balloon"]["paid"] == 1
-      and r.json()["daily"]["balloon"]["day"] == "2026-11-10", r.text)
+# Audit #8: the server ignores the client-sent day and stores today Eastern,
+# so posting a different day no longer simulates a new day — assert the
+# canonicalization itself (stored day is today, paid max-merges).
+from datetime import datetime
+from zoneinfo import ZoneInfo
+today_eastern = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+check("balloon day canonicalized to today Eastern, paid max-merges",
+      r.json()["daily"]["balloon"]["day"] == today_eastern
+      and r.json()["daily"]["balloon"]["paid"] == 2, r.text)
 r = client.post(f"{baseA}/games", json={"game": "chess", "best": 5}, headers=auth(tokA))
 r = client.post(f"{baseA}/games", json={"game": "chess", "best": 3}, headers=auth(tokA))
 r = client.get(f"{baseA}/games", headers=auth(tokA))
@@ -209,11 +216,11 @@ check("POST game bad day -> 422", r.status_code == 422, f"got {r.status_code}")
 
 print("== Quiz stats: max-merge ==")
 r = client.get(f"{baseA}/quiz-stats", headers=auth(tokA))
-check("GET quiz-stats empty", r.json() == {"streak_best": 0, "correct_total": 0}, r.text)
+check("GET quiz-stats empty", r.json()["streak_best"] == 0 and r.json()["correct_total"] == 0 and r.json()["today"]["correct"] == 0 and r.json()["today"]["attempted"] == 0, r.text)
 r = client.post(f"{baseA}/quiz-stats", json={"streak_best": 7, "correct_total": 42}, headers=auth(tokA))
 r = client.post(f"{baseA}/quiz-stats", json={"streak_best": 3, "correct_total": 10}, headers=auth(tokA))
 r = client.get(f"{baseA}/quiz-stats", headers=auth(tokA))
-check("quiz-stats keep max", r.json() == {"streak_best": 7, "correct_total": 42}, r.text)
+check("quiz-stats keep max", r.json()["streak_best"] == 7 and r.json()["correct_total"] == 42 and r.json()["today"]["correct"] == 0 and r.json()["today"]["attempted"] == 0, r.text)
 
 print("== Leaderboard identity: save + partial ==")
 r = client.get(f"{baseA}/leaderboard-identity", headers=auth(tokA))

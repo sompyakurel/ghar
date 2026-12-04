@@ -1,0 +1,5 @@
+# Test-only deps (not installed in the production image).
+# httpx is required by starlette.testclient (TestClient) — without it
+# the backend test suite fails on import with
+# "starlette.testclient requires httpx".
+httpx>=0.27
