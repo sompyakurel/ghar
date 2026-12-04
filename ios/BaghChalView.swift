@@ -267,8 +267,9 @@ private func keyIsLess(_ a: (Int, Int, Int, Double), _ b: (Int, Int, Int, Double
 struct BaghChalView: View {
     @AppStorage("ghar.xp.total") private var totalXP = 0
     @AppStorage("ghar.last.win") private var lastWin = ""
-    @AppStorage("ghar.baghchal.day") private var paidDay = ""
-    @AppStorage("ghar.baghchal.paid") private var paidCount = 0
+    // Daily cap (audit #7, 2026-12-04): the 3-paid-games/day cap is
+    // shared with the server via SoloGameRewards. Was local-only
+    // (ghar.baghchal.day / ghar.baghchal.paid) before.
     @Environment(\.dismiss) private var dismiss
 
     enum Phase { case ready, playing, done }
@@ -281,6 +282,15 @@ struct BaghChalView: View {
     @State private var hint: BaghHint?
     @State private var result: BaghChalEngine.Outcome = .playing
     @State private var xpEarned = 0
+    // 1.0.1: once-per-game XP guard — checkDone() is called from six
+    // sites (incl. async timers), and without this the win/finish XP
+    // could pay twice for one game. Reset in startGame().
+    @State private var xpPaid = false
+    // 1.0.1: game generation — startGame() bumps it, and every pending
+    // timer closure captures the generation it was scheduled in. A
+    // stale timer from a previous game sees a mismatch and no-ops
+    // instead of moving pieces on the fresh board.
+    @State private var gameGeneration = 0
     // Adaptive music: synthesized in-app (no audio files), intensity
     // follows the danger — see BaghChalMusic below.
     @StateObject private var music = BaghChalMusic()
@@ -668,6 +678,8 @@ struct BaghChalView: View {
         hint = nil
         result = .playing
         xpEarned = 0
+        xpPaid = false
+        gameGeneration += 1
         tigerThinking = false
         passNotice = false
         hintsLeft = 3
@@ -746,7 +758,9 @@ struct BaghChalView: View {
         guard twoPlayer else { return }
         if engine.goatsInHand == 0, engine.goatMoves().isEmpty, result == .playing {
             passNotice = true
+            let gen = gameGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                guard gen == gameGeneration, phase == .playing, result == .playing else { return }
                 passNotice = false
                 engine.passGoats()
                 _ = checkDone()
@@ -761,7 +775,12 @@ struct BaghChalView: View {
         if checkDone() { return }
         guard !twoPlayer else { return }
         tigerThinking = true
+        let gen = gameGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            guard gen == gameGeneration, phase == .playing, result == .playing else {
+                tigerThinking = false
+                return
+            }
             guard let m = tigerAIMove(engine) else {
                 // No tiger moves: the kid wins by trapping.
                 tigerThinking = false
@@ -776,6 +795,7 @@ struct BaghChalView: View {
             if engine.goatsInHand == 0, engine.goatMoves().isEmpty {
                 passNotice = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    guard gen == gameGeneration, phase == .playing, result == .playing else { return }
                     passNotice = false
                     engine.passGoats()
                     if !checkDone() { afterGoatTurn() }
@@ -794,15 +814,13 @@ struct BaghChalView: View {
         music.playStinger(win: o == .goatsWin)
         // XP: win 10, finish 2 — max 3 paid games a day.
         // 2-player is just for fun: no XP, so nobody farms the board
-        // with a friend as a punching bag.
-        if !twoPlayer {
-            let today = Streak.todayString
-            if paidDay != today { paidDay = today; paidCount = 0 }
-            if paidCount < maxPaidPerDay {
-                paidCount += 1
-                xpEarned = (o == .goatsWin) ? 10 : 2
-                totalXP += xpEarned
-            }
+        // with a friend as a punching bag. The cap is shared with the
+        // server via SoloGameRewards (audit #7), so the web and the
+        // app draw from the same 3/day. award() returns 0 when the
+        // cap is already hit, and adds the XP itself when it pays.
+        if !twoPlayer, !xpPaid {
+            xpPaid = true
+            xpEarned = SoloGameRewards.award(game: "baghchal", xp: (o == .goatsWin) ? 10 : 2, maxPaidGames: maxPaidPerDay)
         }
         if o == .goatsWin {
             WinFanfare.play()

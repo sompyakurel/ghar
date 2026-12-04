@@ -69,6 +69,16 @@ PYEOF
 # Spoken clips: copied as-is.
 cp "$BACKEND"/app/static/audio/nepal-v1/*.m4a "$DST/audio/nepal-v1/"
 
+# Danfe map clips (Phase 5.4): Som's cloned voice, name + fact per place
+# and one province-name clip each. Source: backend/app/static/audio/map/
+# (61 .m4a, pulled from the website S3). Bundled to Content/audio/map/
+# so the map's "Hear it" plays the recording, not the phone voice.
+mkdir -p "$DST/audio/map"
+for f in "$BACKEND"/app/static/audio/map/*.m4a; do
+    [ -e "$f" ] || continue
+    cp "$f" "$DST/audio/map/"
+done
+
 # Cloned-voice clips: the assistant can't push binaries to this Mac, so they
 # arrive as base64 text in audio_b64/ and get decoded here — same pattern as
 # the images_b64 pictures above. Decoded after the cp so the clone wins.
@@ -102,6 +112,31 @@ mkdir -p "$DST/images/myghar"
 for f in "$BACKEND"/app/static/images/myghar/*.png; do
     [ -e "$f" ] || continue
     cp "$f" "$DST/images/myghar/"
+done
+
+# Danfe the monal (Phase 5.4): the real bird art for the map — perched,
+# wings up/down (flight), landing, glide. Source:
+# backend/app/static/images/danfe/*.png -> Content/images/danfe/
+mkdir -p "$DST/images/danfe"
+for f in "$BACKEND"/app/static/images/danfe/*.png; do
+    [ -e "$f" ] || continue
+    cp "$f" "$DST/images/danfe/"
+done
+
+# Chess piece art (Games section, 2026-12-03): the four piece sets as
+# PNGs, converted from the website's SVG artwork (assets/images/chess/).
+# Source: backend/app/static/images/chess/<set>/Chess_*.png ->
+# Content/images/chess/<set>/ — the app loads them by set + piece
+# (ChessThemes.chessPieceImage). Skips cleanly when the folder isn't
+# there yet (before the chess-pieces tarball is extracted); the board
+# then falls back to the Unicode glyphs, so a rebuild never fails.
+mkdir -p "$DST/images/chess"
+for set in classic merida alpha pirouetti; do
+    mkdir -p "$DST/images/chess/$set"
+    for f in "$BACKEND"/app/static/images/chess/$set/*.png; do
+        [ -e "$f" ] || continue
+        cp "$f" "$DST/images/chess/$set/"
+    done
 done
 
 echo "Ghar content bundled: $(ls "$DST/audio/nepal-v1" | wc -l | tr -d ' ') clips, $(ls "$DST/images/nepal-v1" | wc -l | tr -d ' ') images."

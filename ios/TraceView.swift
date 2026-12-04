@@ -5,7 +5,7 @@ import AVFoundation
 ///   1. Trace the dotted picture.
 ///   2. Trace the dotted Nepali word (big box, room to draw).
 /// Each step needs ~70% coverage before the next unlocks. Finishing both
-/// reveals the full-color picture: confetti, the word plays, +5 XP the
+/// reveals the full-color picture: confetti, the word plays, +2 XP the
 /// first time per word.
 struct TraceView: View {
     @State private var word: Word
@@ -240,13 +240,14 @@ struct TraceView: View {
 
     private func completeTrace() {
         withAnimation { step = 2 }
-        // +5 XP the first time this word is traced.
+        // +2 XP the first time this word is traced (web + economy
+        // spec D2 — was +5, now matches the web's +2).
         var traced = (try? JSONDecoder().decode(Set<String>.self, from: tracedData)) ?? Set<String>()
         let isNew = !traced.contains(word.id)
         if isNew {
             traced.insert(word.id)
             tracedData = (try? JSONEncoder().encode(traced)) ?? Data()
-            totalXP += 5
+            totalXP += 2
         }
         // No word audio here — it already played with the name card after
         // the picture. The finale is just the congrats fanfare.
@@ -396,6 +397,11 @@ struct GiftBoxView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var opened = false
+    // Set synchronously in openBox() — the prize lands inside a
+    // 0.6s delayed closure, and the button was only disabled on
+    // `opened`, so a double-tap in the shake window granted the
+    // prize twice (audit R7).
+    @State private var opening = false
     @State private var prizeItem: ShopItem?
     @State private var prizeXP = 0
     @State private var shaking = false
@@ -411,6 +417,16 @@ struct GiftBoxView: View {
                 Text("Tap the gift! 🎁")
                     .font(.headline)
                     .foregroundStyle(.secondary)
+                // Odds disclosure (audit R19, matching the teen
+                // mystery prize): the draw is one uniform random
+                // pick from the treasures you don't own yet, with a
+                // 10–30 XP fallback once all 6 are owned. The box is
+                // earned-only, never purchased.
+                Text("Mystery prize: one of 🏹 Slingshot, 🧺 Woven tray, ☸️ Spinning wheel, 🗡️ Khukuri, 🎻 Sarangi, or 🏺 Water pitcher — picked at random, each treasure you don't own yet has an equal chance. Own them all and the box pays 10–30 XP instead. Earned by finishing a trace deck, never for sale.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
 
                 Button(action: openBox) {
                     Text(opened ? "🎉" : "🎁")
@@ -422,7 +438,7 @@ struct GiftBoxView: View {
                         .animation(.spring(), value: opened)
                 }
                 .buttonStyle(.plain)
-                .disabled(opened)
+                .disabled(opened || opening)
 
                 if opened {
                     if let item = prizeItem {
@@ -477,11 +493,17 @@ struct GiftBoxView: View {
     }
 
     private func openBox() {
+        // Synchronous guard + flag: the prize is granted inside a
+        // 0.6s delayed closure, so without this a second tap in
+        // the shake window scheduled a second grant (audit R7).
+        guard !opening, !opened else { return }
+        opening = true
         // Shake first, then burst open with the prize.
         shaking = true
         WinFanfare.play()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
             shaking = false
+            opening = false
             // The prize: one random unowned mystery item for My Ghar.
             // All owned already? Fall back to a bonus XP prize.
             var owned = (try? JSONDecoder().decode(Set<String>.self, from: ownedData)) ?? Set<String>()

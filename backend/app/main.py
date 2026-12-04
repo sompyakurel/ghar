@@ -209,6 +209,13 @@ def support_page():
     return FileResponse(PAGES_DIR / "support.html", media_type="text/html")
 
 
+@app.get("/terms")
+def terms_page():
+    # Terms of Use with the zero-tolerance policy for objectionable
+    # content (Apple guideline 1.2 — Phase 7, 2026-12-03).
+    return FileResponse(PAGES_DIR / "terms.html", media_type="text/html")
+
+
 @app.get("/")
 def landing_page():
     return FileResponse(PAGES_DIR / "landing.html", media_type="text/html")

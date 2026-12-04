@@ -84,6 +84,10 @@ struct BalloonPopView: View {
 
     @AppStorage("ghar.xp.total") private var totalXP = 0
     @AppStorage("ghar.balloon.best") private var bestScore = 0
+    // Daily cap (audit #7, 2026-12-04): the 3-paid-games/day cap is
+    // shared with the server via SoloGameRewards, so the web and the
+    // app draw from the same cap. Was local-only (ghar.balloon.day /
+    // ghar.balloon.paid) before — the web had its own separate cap.
     @Environment(\.dismiss) private var dismiss
 
     enum Phase { case ready, playing, done }
@@ -93,6 +97,9 @@ struct BalloonPopView: View {
     @State private var target: Word?
     @State private var score = 0
     @State private var xpEarned = 0
+    // Whether THIS game pays XP (decided in startGame: first 3 games
+    // of the day pay, later ones are just for fun).
+    @State private var gamePaid = false
     /// Wrong-tap penalty (Som's call 2026-10-19, after his cousin gamed
     /// the game by mashing every balloon): a wrong tap costs 3 seconds
     /// and drops the current target's pop from +2 XP to +1.
@@ -106,6 +113,7 @@ struct BalloonPopView: View {
 
     private let roundSeconds = 60
     private let xpPerPop = 2
+    private let maxPaidPerDay = 3
     private let balloonColors: [Color] = [.red, .blue, .green, .orange, .purple, .pink]
 
     /// Only words with pictures — the game is hear-it, find-the-picture.
@@ -322,6 +330,11 @@ struct BalloonPopView: View {
     private func startGame() {
         score = 0
         xpEarned = 0
+        // First 3 games of the day pay XP; later games are just for fun.
+        // (A started game counts toward the 3, so quitting mid-game
+        // doesn't let the cap be dodged.) The slot is claimed in
+        // SoloGameRewards, so the web sees this game as used too.
+        gamePaid = SoloGameRewards.claimPaidGame(game: "balloon", maxPaidGames: maxPaidPerDay)
         timeLeft = roundSeconds
         particles = []
         balloons = []
@@ -334,6 +347,10 @@ struct BalloonPopView: View {
     private func endGame() {
         stopTimers()
         if score > bestScore { bestScore = score }
+        // Record the per-pop XP against the shared daily cap, so the
+        // web sees what this game paid (audit #7). The XP is already
+        // in totalXP (added per pop); recordXP only updates the cap.
+        SoloGameRewards.recordXP(game: "balloon", xp: xpEarned)
         phase = .done
         WinFanfare.play()
     }
@@ -424,7 +441,7 @@ struct BalloonPopView: View {
             ))
         }
         score += 1
-        let xp = targetMissed ? 1 : xpPerPop
+        let xp = gamePaid ? (targetMissed ? 1 : xpPerPop) : 0
         xpEarned += xp
         totalXP += xp
         balloons.remove(at: i)

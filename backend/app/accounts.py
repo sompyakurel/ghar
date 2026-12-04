@@ -2045,7 +2045,7 @@ def save_myghar(child_id: str, body: MyGharIn, request: Request):
         conn.close()
 
 
-GAMES = ("balloon", "baghchal", "chess", "memory", "scramble", "fetch")
+GAMES = ("balloon", "baghchal", "chess", "memory", "scramble", "fetch", "places")
 
 
 class GameIn(BaseModel):
@@ -2098,7 +2098,16 @@ def save_game(child_id: str, body: GameIn, request: Request):
     whose best is fewest moves (min-merge). A difficulty (easy/med/hard)
     stores a per-difficulty best; without one the overall best is set.
     The XP itself is still validated by /progress, so this can never
-    mint XP on its own."""
+    mint XP on its own.
+
+    Day canonicalization (audit #8, 2026-12-04): the day is ALWAYS the
+    server's Eastern date (America/New_York), never the client-sent
+    day. The web used to send UTC days and the app sends Eastern days,
+    so the same evening was stored under two different date keys and
+    the caps never merged — a child could collect a full daily cap on
+    both surfaces. The website now computes its day in Eastern too, so
+    client and server agree; the server still wins if they ever differ.
+    """
     if body.game not in GAMES:
         raise HTTPException(status_code=422, detail="Unknown game")
     if body.day and not _is_date(body.day):
@@ -2110,11 +2119,14 @@ def save_game(child_id: str, body: GameIn, request: Request):
         parent = _parent_from_session(conn, request)
         _child_of_parent(conn, parent["id"], child_id)
         if body.day:
+            # Canonical Eastern day (audit #8) — ignore the client-sent
+            # day value; the format was already validated above.
+            day = _today_eastern()
             row = conn.execute(
                 "SELECT day, paid, xp_today FROM game_daily WHERE child_id = ? AND game = ?",
                 (child_id, body.game),
             ).fetchone()
-            if row and row["day"] == body.day:
+            if row and row["day"] == day:
                 paid = max(row["paid"], body.paid, 0)
                 xp_today = max(row["xp_today"], body.xp_today, 0)
             else:
@@ -2126,7 +2138,7 @@ def save_game(child_id: str, body: GameIn, request: Request):
                    ON CONFLICT(child_id, game, day) DO UPDATE SET
                      paid = excluded.paid, xp_today = excluded.xp_today,
                      updated_at = excluded.updated_at""",
-                (child_id, body.game, body.day, paid, xp_today, time.time()),
+                (child_id, body.game, day, paid, xp_today, time.time()),
             )
         if body.best >= 0:
             diff = body.difficulty or "overall"

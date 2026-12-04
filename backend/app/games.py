@@ -41,13 +41,17 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
-from .accounts import _db, _parent_from_session, _child_of_parent
+from .accounts import _db, _effective_unlocked, _parent_from_session, _child_of_parent
 
 router = APIRouter(prefix="/accounts", tags=["friend-games"])
 
 BOARD_GAMES = {"chess", "baghchal"}
 DUEL_GAMES = {"quiz", "balloon", "memory", "scramble", "places"}
 ALL_GAMES = BOARD_GAMES | DUEL_GAMES
+
+# Free tier plays only these duels; chess, baghchal, scramble and
+# places need Premium on both sides (enforced in create_game).
+FREE_DUEL_GAMES = {"balloon", "memory", "quiz"}
 
 WIN_XP = 10
 FINISH_XP = 2
@@ -99,12 +103,15 @@ def _gdb() -> sqlite3.Connection:
                opponent_result TEXT,
                status TEXT NOT NULL DEFAULT 'active',
                winner TEXT,
+               end_reason TEXT,
                created_at REAL NOT NULL,
                updated_at REAL NOT NULL)"""
     )
     fg_cols = [r["name"] for r in conn.execute("PRAGMA table_info(friend_games)").fetchall()]
     if fg_cols and "rematch_of" not in fg_cols:
         conn.execute("ALTER TABLE friend_games ADD COLUMN rematch_of TEXT")
+    if fg_cols and "end_reason" not in fg_cols:
+        conn.execute("ALTER TABLE friend_games ADD COLUMN end_reason TEXT")
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_fg_rematch_of"
         " ON friend_games(rematch_of) WHERE rematch_of IS NOT NULL"
@@ -163,13 +170,15 @@ def _grant_reward(conn, child_id, game_id, xp):
     )
 
 
-def _finish(conn, game, winner):
+def _finish(conn, game, winner, reason=None):
     """winner: a child_id, 'draw', or None (abandon). Sets status and
-    grants the XP rewards. Caller commits."""
+    grants the XP rewards. Caller commits. reason records HOW the
+    game ended ('resign' when a player resigns) so clients can say
+    why the match was won; None means a normal win / abandon."""
     gid = game["id"]
     conn.execute(
-        "UPDATE friend_games SET status = ?, winner = ?, turn = NULL, updated_at = ? WHERE id = ?",
-        ("finished" if winner is not None else "abandoned", winner, time.time(), gid),
+        "UPDATE friend_games SET status = ?, winner = ?, end_reason = ?, turn = NULL, updated_at = ? WHERE id = ?",
+        ("finished" if winner is not None else "abandoned", winner, reason, time.time(), gid),
     )
     if winner == "draw":
         _grant_reward(conn, game["challenger"], gid, DRAW_XP)
@@ -227,6 +236,7 @@ def _public(conn, game, viewer, detail=False):
         "winner": (None if winner is None else
                    "draw" if winner == "draw" else
                    "me" if winner == me else "opponent"),
+        "end_reason": game["end_reason"] if "end_reason" in game.keys() else None,
         "created_at": game["created_at"],
         "updated_at": game["updated_at"],
     }
@@ -377,6 +387,27 @@ def create_game(child_id: str, body: CreateGameIn, request: Request):
                 or mine["group_code"] != theirs["group_code"]):
             raise HTTPException(status_code=403,
                                 detail="You can only play friends in your leaderboard group")
+        # Premium gate (Gemini audit #2): the free tier plays only
+        # balloon, memory and quiz duels. Chess, Bagh-Chal, Scramble
+        # and Places need Premium on BOTH sides — the challenger's
+        # parent and the opponent's parent. Enforced here, not just
+        # in the client's hub: a free account could otherwise create
+        # a paid game by calling this endpoint directly.
+        if body.game not in FREE_DUEL_GAMES:
+            if not _effective_unlocked(parent)[0]:
+                raise HTTPException(status_code=403,
+                                    detail="This game needs Premium — unlock Ghar to play it")
+            opp_row = conn.execute(
+                "SELECT parent_id FROM children WHERE id = ?",
+                (body.opponent_child_id,),
+            ).fetchone()
+            if opp_row:
+                opp_parent = conn.execute(
+                    "SELECT * FROM parents WHERE id = ?", (opp_row["parent_id"],)
+                ).fetchone()
+                if opp_parent and not _effective_unlocked(opp_parent)[0]:
+                    raise HTTPException(status_code=403,
+                                        detail="Your friend needs Premium to play this game")
         active = conn.execute(
             "SELECT COUNT(*) AS n FROM friend_games WHERE status = 'active'"
             " AND (challenger = ? OR opponent = ?)",
@@ -691,7 +722,7 @@ def resign(child_id: str, game_id: str, request: Request):
         if game["kind"] != "board" or game["status"] != "active":
             raise HTTPException(status_code=409, detail="Only an active board game can be resigned")
         winner = game["opponent"] if child_id == game["challenger"] else game["challenger"]
-        _finish(conn, game, winner)
+        _finish(conn, game, winner, reason="resign")
         conn.commit()
         game = conn.execute("SELECT * FROM friend_games WHERE id = ?", (game_id,)).fetchone()
         return _public(conn, game, child_id, detail=True)

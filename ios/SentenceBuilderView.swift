@@ -24,6 +24,10 @@ struct SentenceBuilderView: View {
     // Anti-mash (Som's call 2026-10-19): wrong word orders don't pay
     // the full +5. attempts > 0 at solve time drops the sentence to +2.
     @State private var attempts = 0
+    // 1.0.1: solved guard — once a sentence is built correctly, the
+    // tiles stay tappable for 1.6s until nextSentence() runs, and
+    // unplace/re-place used to re-pay the +5. Mirrors the website.
+    @State private var solved = false
     // Actual XP paid (missed sentences pay 2, not 5) — the summary
     // screens show these, not correctCount * 5.
     @State private var roundEarnedXP = 0
@@ -220,10 +224,12 @@ struct SentenceBuilderView: View {
     private func dealSentence() {
         placedIDs = []
         attempts = 0
+        solved = false
         poolIDs = sentence.wordIDs.shuffled()
     }
 
     private func place(_ id: String) {
+        guard !solved else { return }
         placedIDs.append(id)
         poolIDs.removeAll { $0 == id }
         if placedIDs.count == sentence.wordIDs.count {
@@ -232,12 +238,15 @@ struct SentenceBuilderView: View {
     }
 
     private func unplace(_ id: String) {
+        guard !solved else { return }
         placedIDs.removeAll { $0 == id }
         poolIDs.append(id)
     }
 
     private func checkAnswer() {
+        guard !solved else { return }
         if placedIDs == sentence.wordIDs {
+            solved = true
             correctCount += 1
             roundCorrect += 1
             let earned = attempts == 0 ? 5 : 2

@@ -1,14 +1,23 @@
 import SwiftUI
 
-/// "For Grown-ups": a simple progress screen for parents.
-/// Everything here is read straight from on-device UserDefaults.
-/// Ghar has no accounts and no tracking; the only data that ever
-/// leaves the device is a leaderboard nickname + scores, and only
-/// when a family chooses to join a group.
+/// "For Grown-ups": a simple progress screen for parents, plus the
+/// parent-account section (Phase 4: sign in to sync with the website).
+/// Progress stats are read from on-device UserDefaults. Ghar has no
+/// ads and no tracking; the only data that ever leaves the device is
+/// your family's progress (when signed in) and a leaderboard nickname
+/// + scores (only when a family chooses to join a group).
 struct ParentsView: View {
+    /// The content pack, so the dashboard can resolve deck / mission /
+    /// word names. Nil until the pack loads — the dashboard link only
+    /// appears once it is set.
+    let pack: ContentPack?
+
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var auth: AuthService
     @ObservedObject private var premium = PremiumManager.shared
     @AppStorage("ghar.premium.unlocked") private var isUnlockedFlag = false
+    @State private var showingGate = false
+    @State private var showingSignIn = false
 
     private var totalXP: Int {
         UserDefaults.standard.integer(forKey: "ghar.xp.total")
@@ -35,7 +44,7 @@ struct ParentsView: View {
         NavigationStack {
             List {
                 Section {
-                    Text("Everything below lives on this device. Ghar has no accounts, no tracking, and no ads. If your family joins a leaderboard group, the nickname and scores you share there are the one exception.")
+                    Text("Sign in below to sync progress between this device and gharlearn.com — same account, same learners, same unlock. Ghar has no ads and no tracking. The only data that ever leaves the device is your family's progress (when signed in) and a leaderboard nickname + scores (only when you join a group).")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -46,6 +55,43 @@ struct ParentsView: View {
                     statRow("Quiz answers right", value: "\(quizCorrect)")
                     statRow("Best quiz streak", value: "\(quizBestStreak) in a row")
                     statRow("Day streak", value: dayStreak == 1 ? "1 day" : "\(dayStreak) days")
+                }
+
+                // Full per-child dashboard (Phase 5): the website's
+                // parent dashboard, from the server — what each learner
+                // did today, their progress, and everything that syncs.
+                // No Ask Bhunte history here; Ask stays website-only.
+                if let pack {
+                    Section("Dashboard") {
+                        NavigationLink {
+                            ParentDashboardView(pack: pack)
+                        } label: {
+                            HStack {
+                                Text("📊 Parent dashboard")
+                                Spacer()
+                                Text("Per child, from the server")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                Section("Parent account") {
+                    if auth.isSignedIn {
+                        HStack {
+                            Text("Signed in")
+                            Spacer()
+                            Text(auth.email ?? "")
+                                .foregroundStyle(.secondary)
+                        }
+                        Button("Manage account") { showingGate = true }
+                    } else {
+                        Text("Not signed in. Progress on this device isn't synced yet.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Button("Sign in") { showingGate = true }
+                    }
                 }
 
                 Section("Premium") {
@@ -67,6 +113,19 @@ struct ParentsView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .sheet(isPresented: $showingGate) {
+                ParentalGateView {
+                    // The gate dismisses itself first; give the sheet a
+                    // beat to close before the sign-in sheet opens, or
+                    // SwiftUI drops the second presentation.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        showingSignIn = true
+                    }
+                }
+            }
+            .sheet(isPresented: $showingSignIn) {
+                SignInView()
             }
         }
     }
