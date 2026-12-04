@@ -8288,12 +8288,15 @@ struct MyGharView: View {
     // Big-ticket upgrades: long-term XP goals that change the yard.
     // Garden (phulbari) blooms flowers; chautari grows the classic
     // Nepali rest-stop tree with its stone platform.
-    // Decoration sets: own every item in a set, pocket a bonus. The long game.
+    // Decoration sets: own every item in a set to complete it — celebration
+    // only, no bonus XP. Spending XP should not earn XP (Som, 2026-11-12;
+    // app aligned to the website 2026-12-04). The bonus field stays at 0
+    // to mirror the website's DECO_SETS.
     private let decoSets: [DecoSet] = [
-        DecoSet(id: "tihar", nameEn: "Tihar Set", itemIds: ["diyo", "sayapatri", "rangoli", "mala"], bonus: 40),
-        DecoSet(id: "garden", nameEn: "Garden Set", itemIds: ["tulsi", "jamara"], bonus: 50),
-        DecoSet(id: "home", nameEn: "Home Set", itemIds: ["door", "windows", "flags", "buddy"], bonus: 60),
-        DecoSet(id: "sky", nameEn: "Sky & Temple Set", itemIds: ["changa", "himal", "ghanta", "mandir"], bonus: 100),
+        DecoSet(id: "tihar", nameEn: "Tihar Set", itemIds: ["diyo", "sayapatri", "rangoli", "mala"], bonus: 0),
+        DecoSet(id: "garden", nameEn: "Garden Set", itemIds: ["tulsi", "jamara"], bonus: 0),
+        DecoSet(id: "home", nameEn: "Home Set", itemIds: ["door", "windows", "flags", "buddy"], bonus: 0),
+        DecoSet(id: "sky", nameEn: "Sky & Temple Set", itemIds: ["changa", "himal", "ghanta", "mandir"], bonus: 0),
     ]
 
     /// IDs of owned decorations (bought + prizes), decoded from storage.
@@ -8311,7 +8314,7 @@ struct MyGharView: View {
         (try? JSONDecoder().decode(Set<String>.self, from: completedData)) ?? []
     }
 
-    /// Set ids whose completion bonus was already paid (paid once, ever).
+    /// Set ids already completed (celebrated once, ever — no XP).
     private var awardedSets: Set<String> {
         (try? JSONDecoder().decode(Set<String>.self, from: awardedSetsData)) ?? []
     }
@@ -9288,11 +9291,11 @@ struct MyGharView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .padding(.horizontal)
 
-                // Decoration Sets: complete a set, pocket a bonus.
+                // Decoration Sets: complete a set by owning every item.
                 // Collapsed by default — tap the header to open.
                 DisclosureGroup(isExpanded: $setsOpen) {
                     VStack(alignment: .leading, spacing: 12) {
-                    Text("Own every item in a set to pocket its bonus — each set pays once.")
+                    Text("Own every item in a set to complete it.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     ForEach(decoSets) { set in
@@ -9300,7 +9303,7 @@ struct MyGharView: View {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(set.nameEn).font(.headline)
-                                Text("\(got)/\(set.itemIds.count) · bonus +\(set.bonus) XP")
+                                Text("\(got)/\(set.itemIds.count) owned")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
@@ -10124,20 +10127,20 @@ struct MyGharView: View {
         dogRoamTimer = nil
     }
 
-    /// Set bonuses: own every item in a set, pocket the bonus — once ever.
-    /// Also runs on appear, so sets completed before this update pay out
-    /// as a welcome-back surprise instead of being missed.
-    /// Awards set-completion bonuses. `silent` (purchases) skips the
-    /// praise fanfare — buying speaks the item's name and nothing else.
+    /// Set completion: own every item in a set to complete it — celebration
+    /// only, no bonus XP (Som: spending XP should not earn XP). Also runs
+    /// on appear, so sets completed before this update still get their
+    /// celebration instead of being missed.
+    /// `silent` (purchases) skips the praise fanfare — buying speaks the
+    /// item's name and nothing else.
     private func checkSets(silent: Bool = false) {
         var awarded = awardedSets
         var changed = false
         for set in decoSets where !awarded.contains(set.id) {
             if set.itemIds.allSatisfy(ownedIDs.contains) {
                 awarded.insert(set.id)
-                totalXP += set.bonus
                 changed = true
-                lastWin = "\(set.nameEn) complete! +\(set.bonus) XP 🎁"
+                lastWin = "\(set.nameEn) complete! 🎁"
             }
         }
         if changed {
@@ -10978,7 +10981,8 @@ struct ShopItem: Identifiable {
     let cost: Int
 }
 
-/// A decoration set: own every item, pocket the bonus — paid once, ever.
+/// A decoration set: own every item to complete it — celebration only,
+/// no bonus XP. The bonus field is kept at 0 to mirror the website.
 struct DecoSet: Identifiable {
     let id: String
     let nameEn: String
