@@ -45,14 +45,18 @@ struct GharApp: App {
                     // when this Apple ID owns nothing).
                     await PremiumManager.shared.claimAppleUnlock()
                 }
-                // Foreground sync (Gemini audit #3): the launch task
-                // above is the only sync that used to run, so an app
-                // left in memory never pushed progress to the server
+                // Foreground + background sync (Gemini audit #3 and
+                // follow-up): the launch task above used to be the only
+                // sync, so an app left in memory never pushed progress
                 // until a cold restart. Coming back to the foreground
-                // now syncs, so a deck finished on the phone shows on
-                // the website minutes later, not tomorrow.
+                // now syncs — and leaving for the background syncs too,
+                // so a deck finished on the phone pushes before the
+                // child locks the screen or switches to the laptop,
+                // instead of waiting for the next reopen. The merge is
+                // max-merge + idempotent pushes, so a background sync
+                // cut short by iOS is harmless — the next sync retries.
                 .onChange(of: scenePhase) { _, phase in
-                    if phase == .active {
+                    if phase == .active || phase == .background {
                         Task { await sync.syncNow() }
                     }
                 }

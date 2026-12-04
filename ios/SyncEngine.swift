@@ -29,9 +29,14 @@ import Foundation
 /// - Room layout (ghar.layout) and stored decorations (ghar.shop.stored):
 ///   the website room and the app room render different coordinate
 ///   systems; syncing raw layout JSON could scramble the room.
-/// - Mystery-box provenance (server `mystery` table): the treasures
-///   themselves sync through the shop; which ones came from a box is
-///   not recorded locally.
+/// - Mystery-box treasures DO sync now (Gemini audit follow-up): the
+///   merge pulls /mystery into the owned set and pushes local
+///   mystery-pool items to /mystery. They are NOT pushed to /shop —
+///   they are prizes, not purchases, and the web dashboard lists
+///   them under "Mystery treasures earned", not "Shop items owned".
+///   (Before this, the app never pulled /mystery, so web-earned
+///   treasures never showed on iOS, and app-earned treasures landed
+///   in /shop, showing as shop items on the web.)
 /// - Games daily counters / quiz stats: the SOLO-game caps for Chess,
 ///   Memory and Scramble DO sync now (audit #7 — SoloGameRewards
 ///   pushes on award, merge() seeds from the server). Balloon Pop,
@@ -94,6 +99,14 @@ final class SyncEngine: ObservableObject {
     private static let sugaTeachCost = 10
     private static let sugaRenameCost = 25
     private static let sugaMimicCost = 20
+
+    /// Mystery-box treasure ids (the 6-item pool — same as
+    /// mysteryBoxPrizes in ContentView and MYSTERY in the website's
+    /// shop-data.js). Prizes, never for sale: they live in /mystery
+    /// on the server, not /shop (Gemini audit follow-up).
+    private static let mysteryTreasureIds: Set<String> = [
+        "guleyli", "nanglo", "charkha", "khukuri", "sarangi", "karuwa",
+    ]
 
     private let defaults = UserDefaults.standard
     private var decoder: JSONDecoder {
@@ -410,6 +423,11 @@ final class SyncEngine: ObservableObject {
     /// per child; later syncs are incremental.
     func mergeOnSignIn(childId: String) async {
         guard AuthService.shared.isSignedIn else { return }
+        // Re-entrancy guard (Gemini audit follow-up): the launch .task
+        // and the scenePhase .onChange can both fire at once, and two
+        // concurrent merge() runs would interleave their reads and
+        // writes. The loser returns now; the next sync retries.
+        guard !isSyncing else { return }
         guard !defaults.bool(forKey: "ghar.sync.merged.\(childId)") else {
             await syncNow(childId: childId)
             return
@@ -465,6 +483,9 @@ final class SyncEngine: ObservableObject {
     /// copy and retries next time.
     func syncNow(childId: String? = nil) async {
         guard AuthService.shared.isSignedIn else { return }
+        // Re-entrancy guard (Gemini audit follow-up): same as
+        // mergeOnSignIn — two concurrent merge() runs interleave.
+        guard !isSyncing else { return }
         let id = childId ?? defaults.string(forKey: "ghar.account.childId") ?? ""
         guard !id.isEmpty else { return }
         isSyncing = true
@@ -504,6 +525,12 @@ final class SyncEngine: ObservableObject {
         // Best-effort like the caps — the local counters stand and
         // the next sync retries.
         let serverQuizStats: ServerQuizStats? = try? await get("/accounts/children/\(childId)/quiz-stats", as: ServerQuizStats.self)
+        // Mystery-box treasures (Gemini audit follow-up): the web keeps
+        // them in /mystery, and the app never pulled it — so a treasure
+        // earned in a web Mystery Box never showed on iOS. Best-effort
+        // like the caps — the local owned set stands and the next sync
+        // retries.
+        let serverMystery: [String] = (try? await getStringList("/accounts/children/\(childId)/mystery")) ?? []
 
         // --- Merge: XP (the heart of it) ---
         let mergedLifetime = max(localLifetime, serverProgress.xp ?? 0)
@@ -531,16 +558,24 @@ final class SyncEngine: ObservableObject {
         // and is not re-buyable; the push-back below maps it back.
         var mergedShop = Set(serverShop.map { $0 == "suga" ? "buddy" : $0 })
         mergedShop.formUnion(localStringSet("ghar.shop.owned"))
+        // Mystery-box treasures from the web's /mystery land in the owned
+        // set too, so a treasure earned in a web Mystery Box shows in
+        // the app room (Gemini audit follow-up — the app never pulled
+        // /mystery before). The ids are the same on both sides.
+        mergedShop.formUnion(serverMystery)
         // Backfill the acquisition order from the server's /shop
         // order (Gemini audit #8): items that arrived from the
         // website (or were bought before order tracking existed)
         // join the order in server order, so the free-3 math in
         // reconstructedSpent matches the website's purchase-order
         // math. The app id "buddy" is the server's "suga".
+        // Mystery treasures are prizes, not purchases — they must not
+        // join the order, or they'd consume a first-3-free slot.
         var shopOrder = (try? JSONDecoder().decode([String].self,
             from: defaults.data(forKey: "ghar.shop.order") ?? Data())) ?? []
         for serverId in serverShop {
             let appId = serverId == "suga" ? "buddy" : serverId
+            guard !Self.mysteryTreasureIds.contains(appId) else { continue }
             if !shopOrder.contains(appId) { shopOrder.append(appId) }
         }
         if let orderData = try? JSONEncoder().encode(shopOrder) {
@@ -764,6 +799,12 @@ final class SyncEngine: ObservableObject {
         }
 
         for itemId in mergedShop {
+            // Mystery-box treasures are not shop purchases — they live
+            // in /mystery, not /shop (Gemini audit follow-up). Pushing
+            // them to /shop put them under "Shop items owned" on the
+            // web dashboard instead of "Mystery treasures earned".
+            // The /mystery push below carries them.
+            guard !Self.mysteryTreasureIds.contains(itemId) else { continue }
             // Map the app id back to the server id (audit R5:
             // "buddy" in the app is "suga" on the server/website).
             // Compare against the server id so a website-bought
@@ -773,6 +814,18 @@ final class SyncEngine: ObservableObject {
             guard !serverShop.contains(serverId) else { continue }
             do {
                 try await postOK("/accounts/children/\(childId)/shop", body: ["item_id": serverId])
+            } catch { lastError = (error as? AuthError)?.message ?? error.localizedDescription }
+        }
+
+        // Mystery-box treasures (Gemini audit follow-up): push local
+        // mystery-pool items the server doesn't have to /mystery, so a
+        // treasure earned in an iOS Mystery Box shows in the web's
+        // "Mystery treasures earned" shelf. The server POST is
+        // idempotent (ON CONFLICT DO NOTHING), so this is safe.
+        for itemId in mergedShop where Self.mysteryTreasureIds.contains(itemId) {
+            guard !serverMystery.contains(itemId) else { continue }
+            do {
+                try await postOK("/accounts/children/\(childId)/mystery", body: ["item_id": itemId])
             } catch { lastError = (error as? AuthError)?.message ?? error.localizedDescription }
         }
 

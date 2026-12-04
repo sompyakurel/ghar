@@ -115,7 +115,19 @@ final class AuthService: ObservableObject {
             if me.unlocked {
                 PremiumManager.shared.isUnlocked = true
             } else {
+                #if DEBUG
+                // DEBUG TestFlight builds auto-unlock in
+                // PremiumManager.init() so testers never hit a lock.
+                // That flag is not a StoreKit entitlement, so a server
+                // 'unlocked: false' must not wipe it — a tester who
+                // hasn't bought in sandbox yet has no entitlement for
+                // hasAppleEntitlement() to find (Gemini audit follow-up).
+                if !PremiumManager.isTestFlight {
+                    PremiumManager.shared.isUnlocked = await PremiumManager.shared.hasAppleEntitlement()
+                }
+                #else
                 PremiumManager.shared.isUnlocked = await PremiumManager.shared.hasAppleEntitlement()
+                #endif
             }
             return true
         } catch {

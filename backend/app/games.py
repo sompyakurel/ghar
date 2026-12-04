@@ -755,6 +755,26 @@ def rematch(child_id: str, game_id: str, request: Request):
             raise HTTPException(status_code=429,
                                 detail="Too many games going at once — finish some first")
         other = game["opponent"] if child_id == game["challenger"] else game["challenger"]
+        # Premium gate (Gemini audit follow-up): a rematch IS a new paid
+        # game — create_game enforces the gate, but rematch never did,
+        # so a refunded parent could rematch a Chess / Bagh-Chal /
+        # Scramble / Places game for free. Same rule as create_game:
+        # both parents effectively unlocked for non-free games.
+        if game["game"] not in FREE_DUEL_GAMES:
+            if not _effective_unlocked(parent)[0]:
+                raise HTTPException(status_code=403,
+                                    detail="This game needs Premium — unlock Ghar to play it")
+            opp_row = conn.execute(
+                "SELECT parent_id FROM children WHERE id = ?",
+                (other,),
+            ).fetchone()
+            if opp_row:
+                opp_parent = conn.execute(
+                    "SELECT * FROM parents WHERE id = ?", (opp_row["parent_id"],)
+                ).fetchone()
+                if opp_parent and not _effective_unlocked(opp_parent)[0]:
+                    raise HTTPException(status_code=403,
+                                        detail="Your friend needs Premium to play this game")
         # Sides swap for board games: the rematch challenger takes the
         # side the other player had.
         side = None
