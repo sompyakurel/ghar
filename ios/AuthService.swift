@@ -226,6 +226,10 @@ final class AuthService: ObservableObject {
         isSignedIn = false
         email = nil
         children = []
+        // Streak reminders: clear the token registration + opt-in so
+        // the next parent on a shared device starts clean and must
+        // opt in themselves.
+        PushManager.shared.resetForSignOut()
     }
 
     private func jsonRequest(

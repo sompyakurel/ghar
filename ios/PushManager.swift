@@ -34,9 +34,18 @@ final class PushManager: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: Self.tokenKey) }
     }
 
+    /// A DELETE that failed when the parent toggled off (e.g. the phone
+    /// was offline). Retried on the next sign-in so the server doesn't
+    /// keep sending reminders the parent turned off.
+    private var pendingUnregister: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.pendingUnregisterKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.pendingUnregisterKey) }
+    }
+
     private static let enabledKey = "ghar.push.remindersEnabled"
     private static let tokenKey = "ghar.push.deviceToken"
     private static let registeredKey = "ghar.push.registeredToken"
+    private static let pendingUnregisterKey = "ghar.push.pendingUnregister"
 
     private init() {
         isEnabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
@@ -65,6 +74,22 @@ final class PushManager: ObservableObject {
     /// signed in, has reminders on, and the token hasn't already been
     /// registered. Safe to call on every sign-in/restore.
     func registerIfNeeded() async {
+        // Retry a DELETE that failed when the parent toggled off (e.g.
+        // offline). Only while reminders are still off — if the parent
+        // turned them back on, the POST below re-registers the token
+        // and the pending DELETE is moot.
+        if pendingUnregister {
+            if isEnabled {
+                pendingUnregister = false
+            } else if let token = deviceToken {
+                do {
+                    _ = try await AuthService.shared.authorizedData(path: "/accounts/device-token?token=\(token)", method: "DELETE", jsonBody: nil)
+                    pendingUnregister = false
+                } catch {
+                    return
+                }
+            }
+        }
         guard isEnabled, AuthService.shared.isSignedIn, let token = deviceToken else { return }
         guard token != registeredToken else { return }
         do {
@@ -90,13 +115,35 @@ final class PushManager: ObservableObject {
         return true
     }
 
-    /// Turn reminders off: tell the server to forget this device, and
-    /// clear the local flag. The app stays registered for remote
+    /// Turn reminders off: tell the server to forget just this device,
+    /// and clear the local flag. The app stays registered for remote
     /// notifications — the token is just no longer on the server.
+    /// A bare DELETE would forget every device the parent owns, so the
+    /// token goes in the query. If the DELETE fails (e.g. offline),
+    /// the retry flag is set so the next sign-in finishes the job —
+    /// otherwise reminders would keep arriving after opt-out.
     func disable() async {
         isEnabled = false
         registeredToken = nil
-        _ = try? await AuthService.shared.authorizedData(path: "/accounts/device-token", method: "DELETE", jsonBody: nil)
+        if let token = deviceToken {
+            do {
+                _ = try await AuthService.shared.authorizedData(path: "/accounts/device-token?token=\(token)", method: "DELETE", jsonBody: nil)
+            } catch {
+                pendingUnregister = true
+            }
+        }
+    }
+
+    /// Clear all reminder state on sign-out, so the next parent on a
+    /// shared device starts clean: the token must be re-registered to
+    /// them, and they must opt in themselves instead of inheriting the
+    /// last parent's toggle. Sign-out deletes the parent's tokens
+    /// server-side, so a pending unregister is moot. Do NOT call this
+    /// from a learner switch (same parent) — only on sign-out.
+    func resetForSignOut() {
+        registeredToken = nil
+        isEnabled = false
+        pendingUnregister = false
     }
 
     /// The system permission prompt. Parent-gated: only ever called

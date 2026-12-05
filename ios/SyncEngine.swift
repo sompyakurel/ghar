@@ -211,7 +211,7 @@ final class SyncEngine: ObservableObject {
         struct Daily: Decodable {
             var day: String?
             var paid: Int?
-            var xp_today: Int?
+            var xpToday: Int?
         }
         var daily: [String: Daily]?
     }
@@ -623,7 +623,14 @@ final class SyncEngine: ObservableObject {
 
         // --- Merge: My Ghar ---
         let mergedBones = mergedLifetime
-        let localFreeUsed = min(localStringSet("ghar.shop.owned").count, Self.freeDecorationCount)
+        // Free decorations (R6): only the purchasable items count toward
+        // the 3 free — mystery treasures, cost-0 exclusives and teen
+        // prizes are owned but never bought, so they must not burn a
+        // free slot on the web.
+        let purchasableOwned = localStringSet("ghar.shop.owned")
+            .intersection(Set(Self.shopPrices.keys))
+            .subtracting(Self.mysteryTreasureIds)
+        let localFreeUsed = min(purchasableOwned.count, Self.freeDecorationCount)
         let mergedFreeUsed = max(serverMyGhar.freeUsed, localFreeUsed)
         var mergedSetBonuses = Set((try? JSONDecoder().decode([String].self,
             from: Data((serverMyGhar.setBonusesJson).utf8))) ?? [])
@@ -667,7 +674,7 @@ final class SyncEngine: ObservableObject {
         if let daily = serverGames?.daily {
             for (game, row) in daily {
                 SoloGameRewards.seedFromServer(game: game, day: row.day ?? "",
-                    paid: row.paid ?? 0, xpToday: row.xp_today ?? 0)
+                    paid: row.paid ?? 0, xpToday: row.xpToday ?? 0)
             }
             for game in SoloGameRewards.syncedGames {
                 await pushGameCap(game: game,

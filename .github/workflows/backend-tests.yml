@@ -39,6 +39,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt -r backend/requirements-test.txt
 
+      - name: Check Apple root certificate is bundled
+        run: test -f backend/app/apple_root_certs/AppleRootCA-G3.cer
+
       - name: Run sync tests
         working-directory: backend
         run: python test_sync.py
