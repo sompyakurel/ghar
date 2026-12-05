@@ -28,6 +28,10 @@ struct ParentDashboardView: View {
     @State private var expanded: Set<String> = []
     @State private var childToDelete: OverviewChild?
     @State private var showingSignIn = false
+    // Streak reminders (2026-12-04): the parent's opt-in, and whether
+    // notifications are denied in Settings (toggle can't deliver then).
+    @State private var remindersOn = PushManager.shared.isEnabled
+    @State private var permissionDenied = false
 
     // MARK: - Lookups (from the pack + the unified shop catalog)
 
@@ -234,10 +238,68 @@ struct ParentDashboardView: View {
                 ForEach(overview.children) { child in
                     childCard(child)
                 }
+                streakReminderCard()
             }
             .padding()
         }
         .refreshable { await load() }
+        .onChange(of: remindersOn) { _, newValue in
+            Task {
+                if newValue {
+                    // Turning on asks the system for permission first.
+                    // If the parent says no, the toggle drops back off
+                    // with a note pointing at Settings.
+                    let ok = await PushManager.shared.enable()
+                    if !ok {
+                        remindersOn = false
+                        permissionDenied = true
+                    } else {
+                        permissionDenied = false
+                    }
+                } else if PushManager.shared.isEnabled {
+                    // Only unregister when it was actually on — the
+                    // permission-denied path above also sets the toggle
+                    // off, and that must not fire a stray DELETE.
+                    await PushManager.shared.disable()
+                    permissionDenied = false
+                }
+            }
+        }
+        .task {
+            // If the parent denied notifications in Settings, the toggle
+            // can't deliver — show it off with the Settings note.
+            let status = await PushManager.shared.authorizationStatus()
+            if status == .denied {
+                remindersOn = false
+                permissionDenied = true
+            } else {
+                remindersOn = PushManager.shared.isEnabled
+            }
+        }
+    }
+
+    // MARK: - Streak reminders (2026-12-04)
+
+    /// The parent's opt-in for the 7 PM streak reminder. Parent-gated:
+    /// the permission prompt only ever appears from this toggle, never
+    /// on first launch. One reminder per child per day, at most, and
+    /// only when the child's streak is at risk.
+    private func streakReminderCard() -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Streak reminders", isOn: $remindersOn)
+                .font(.headline)
+            Text("One reminder at 7 PM if your child hasn't practiced today and their streak is at risk. At most one per child per day.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            if permissionDenied {
+                Text("Notifications are off for Ghar — turn them on in Settings to get reminders.")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding()
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
     }
 
     // MARK: - Child card

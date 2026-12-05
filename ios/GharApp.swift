@@ -3,6 +3,9 @@ import AVFoundation
 
 @main
 struct GharApp: App {
+    // Push notifications (streak reminders): the AppDelegate receives
+    // the APNs device token and hands it to PushManager.
+    @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     // Parent sign-in state, shared with every view (Phase 4).
     @StateObject private var auth = AuthService.shared
     // Progress sync for the active learner (Phase 4).

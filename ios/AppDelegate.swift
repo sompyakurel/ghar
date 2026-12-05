@@ -1,0 +1,44 @@
+import UIKit
+import UserNotifications
+
+/// Receives the APNs device token from iOS and hands it to PushManager.
+/// (SwiftUI has no AppDelegate of its own, so GharApp adapts this one.)
+///
+/// The simulator never gets a token — iOS calls didFailToRegister
+/// there — so the streak reminder can only be proven end-to-end on a
+/// real device (TestFlight), never in the simulator.
+final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
+        Task { @MainActor in PushManager.shared.setDeviceToken(hex) }
+    }
+
+    func application(
+        _ application: UIApplication,
+        didFailToRegisterForRemoteNotificationsWithError error: Error
+    ) {
+        // Push just won't arrive (no capability, no network, simulator).
+        // Never crash on this — the app works fine without reminders.
+        print("[push] failed to register for remote notifications: \(error.localizedDescription)")
+    }
+
+    /// Show the banner (with sound) even when the app is in the
+    /// foreground, so a parent using the app still sees the reminder.
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .sound, .badge]
+    }
+}

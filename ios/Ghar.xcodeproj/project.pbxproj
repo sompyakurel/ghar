@@ -22,9 +22,11 @@
 		7C7C7C7C7C7C7C7C7C7C7C02 /* AccountModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C7C7C7C7C7C7C7C7C7C7C01 /* AccountModels.swift */; };
 		8D8D8D8D8D8D8D8D8D8D8D02 /* AuthService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D8D8D8D8D8D8D8D8D8D8D01 /* AuthService.swift */; };
 		9E9E9E9E9E9E9E9E9E9E9E02 /* SignInView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E9E9E9E9E9E9E9E9E9E9E01 /* SignInView.swift */; };
+		A1A1A1A1A1A1A1A1A1A1A1A2 /* PushManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1A1A1A1A1A1A1A1A1A1A1A1 /* PushManager.swift */; };
 		A29589B436657A5A85B00726 /* SentenceBuilderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FA8A4CA82C049AA9ECBB562 /* SentenceBuilderView.swift */; };
 		ADADADADADADADADADADADAD02 /* SyncEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADADADADADADADADADADADAD01 /* SyncEngine.swift */; };
 		B22C3D4E5F60718293A4B5C6 /* BaghChalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11B2C3D4E5F60718293A4B5 /* BaghChalView.swift */; };
+		B2B2B2B2B2B2B2B2B2B2B2B2 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2B2B2B2B2B2B2B2B2B2B2B1 /* AppDelegate.swift */; };
 		BBBBBBBBBBBBBBBBBBBBBBBB /* GharApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 777777777777777777777777 /* GharApp.swift */; };
 		BEBEBEBEBEBEBEBEBEBEBEBE02 /* CertificateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BEBEBEBEBEBEBEBEBEBEBEBE01 /* CertificateView.swift */; };
 		C1C1C1C1C1C1C1C1C1C1C102 /* ChessEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1C1C1C1C1C1C1C1C1C1C101 /* ChessEngine.swift */; };
@@ -33,10 +35,6 @@
 		C4C4C4C4C4C4C4C4C4C4C402 /* MemoryMatchDuelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4C4C4C4C4C4C4C4C4C4C401 /* MemoryMatchDuelView.swift */; };
 		C5C5C5C5C5C5C5C5C5C5C502 /* WordScrambleDuelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5C5C5C5C5C5C5C5C5C5C501 /* WordScrambleDuelView.swift */; };
 		C6C6C6C6C6C6C6C6C6C6C602 /* ChessView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6C6C6C6C6C6C6C6C6C6C601 /* ChessView.swift */; };
-		D1D1D1D1D1D1D1D1D1D1D102 /* QuizBlitzDuelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1D1D1D1D1D1D1D1D1D1D101 /* QuizBlitzDuelView.swift */; };
-		D5D5D5D5D5D5D5D5D5D5D502 /* BalloonPopDuelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5D5D5D5D5D5D5D5D5D5D501 /* BalloonPopDuelView.swift */; };
-		D6D6D6D6D6D6D6D6D6D6D602 /* PlacesQuizDuelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6D6D6D6D6D6D6D6D6D6D601 /* PlacesQuizDuelView.swift */; };
-		D7D7D7D7D7D7D7D7D7D7D702 /* BaghChalDuelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7D7D7D7D7D7D7D7D7D7D701 /* BaghChalDuelView.swift */; };
 		C7C7C7C7C7C7C7C7C7C7C7C702 /* ChessSoloView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7C7C7C7C7C7C7C7C7C7C7C701 /* ChessSoloView.swift */; };
 		C8C8C8C8C8C8C8C8C8C8C8C802 /* MemoryMatchSoloView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8C8C8C8C8C8C8C8C8C8C8C801 /* MemoryMatchSoloView.swift */; };
 		C9C9C9C9C9C9C9C9C9C9C9C902 /* WordScrambleSoloView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9C9C9C9C9C9C9C9C9C9C9C901 /* WordScrambleSoloView.swift */; };
@@ -45,6 +43,10 @@
 		CCCCCCCCCCCCCCCCCCCCCC02 /* ChessMusic.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCCCCCCCCCCCCCCCCCCCCC01 /* ChessMusic.swift */; };
 		CCCCCCCCCCCCCCCCCCCCCCCC /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 888888888888888888888888 /* ContentView.swift */; };
 		D0D0D0D0D0D0D0D0D0D0D0D002 /* DanfeMapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0D0D0D0D0D0D0D0D0D0D0D001 /* DanfeMapView.swift */; };
+		D1D1D1D1D1D1D1D1D1D1D102 /* QuizBlitzDuelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1D1D1D1D1D1D1D1D1D1D101 /* QuizBlitzDuelView.swift */; };
+		D5D5D5D5D5D5D5D5D5D5D502 /* BalloonPopDuelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5D5D5D5D5D5D5D5D5D5D501 /* BalloonPopDuelView.swift */; };
+		D6D6D6D6D6D6D6D6D6D6D602 /* PlacesQuizDuelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6D6D6D6D6D6D6D6D6D6D601 /* PlacesQuizDuelView.swift */; };
+		D7D7D7D7D7D7D7D7D7D7D702 /* BaghChalDuelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7D7D7D7D7D7D7D7D7D7D701 /* BaghChalDuelView.swift */; };
 		DDDDDDDDDDDDDDDDDDDDDDDD /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 999999999999999999999999 /* Models.swift */; };
 		E1E1E1E1E1E1E1E1E1E1E102 /* PlacesQuizView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1E1E1E1E1E1E1E1E1E1E101 /* PlacesQuizView.swift */; };
 		E7FC071BF55D45F4E77C7F7F /* TextPackView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C77FE75B228FD6BC3C264E20 /* TextPackView.swift */; };
@@ -73,6 +75,7 @@
 		66DCD3EB1E2247BDAE202A51 /* TraceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TraceView.swift; sourceTree = "<group>"; };
 		6B6B6B6B6B6B6B6B6B6B6B01 /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
 		777777777777777777777777 /* GharApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GharApp.swift; sourceTree = "<group>"; };
+		7A40B28930C395AC007AC07C /* Ghar.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Ghar.entitlements; sourceTree = "<group>"; };
 		7AEA28C53075E8680044A87B /* boy-neutral.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = "boy-neutral.jpg"; sourceTree = "<group>"; };
 		7AEA28C73075E8C90044A87B /* boy-talking.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = "boy-talking.jpg"; sourceTree = "<group>"; };
 		7AEA28C93075E8EB0044A87B /* girl-neutral.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = "girl-neutral.jpg"; sourceTree = "<group>"; };
@@ -83,8 +86,10 @@
 		999999999999999999999999 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
 		9E9E9E9E9E9E9E9E9E9E9E01 /* SignInView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignInView.swift; sourceTree = "<group>"; };
 		A11B2C3D4E5F60718293A4B5 /* BaghChalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BaghChalView.swift; sourceTree = "<group>"; };
+		A1A1A1A1A1A1A1A1A1A1A1A1 /* PushManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushManager.swift; sourceTree = "<group>"; };
 		AAAAAAAAAAAAAAAAAAAAAAAA /* GharAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GharAPI.swift; sourceTree = "<group>"; };
 		ADADADADADADADADADADADAD01 /* SyncEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncEngine.swift; sourceTree = "<group>"; };
+		B2B2B2B2B2B2B2B2B2B2B2B1 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		BEBEBEBEBEBEBEBEBEBEBEBE01 /* CertificateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CertificateView.swift; sourceTree = "<group>"; };
 		C1C1C1C1C1C1C1C1C1C1C101 /* ChessEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChessEngine.swift; sourceTree = "<group>"; };
 		C2C2C2C2C2C2C2C2C2C2C201 /* FriendGamesAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FriendGamesAPI.swift; sourceTree = "<group>"; };
@@ -92,10 +97,6 @@
 		C4C4C4C4C4C4C4C4C4C4C401 /* MemoryMatchDuelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryMatchDuelView.swift; sourceTree = "<group>"; };
 		C5C5C5C5C5C5C5C5C5C5C501 /* WordScrambleDuelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WordScrambleDuelView.swift; sourceTree = "<group>"; };
 		C6C6C6C6C6C6C6C6C6C6C601 /* ChessView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChessView.swift; sourceTree = "<group>"; };
-		D1D1D1D1D1D1D1D1D1D1D101 /* QuizBlitzDuelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuizBlitzDuelView.swift; sourceTree = "<group>"; };
-		D5D5D5D5D5D5D5D5D5D5D501 /* BalloonPopDuelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BalloonPopDuelView.swift; sourceTree = "<group>"; };
-		D6D6D6D6D6D6D6D6D6D6D601 /* PlacesQuizDuelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlacesQuizDuelView.swift; sourceTree = "<group>"; };
-		D7D7D7D7D7D7D7D7D7D7D701 /* BaghChalDuelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BaghChalDuelView.swift; sourceTree = "<group>"; };
 		C77FE75B228FD6BC3C264E20 /* TextPackView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextPackView.swift; sourceTree = "<group>"; };
 		C7C7C7C7C7C7C7C7C7C7C7C701 /* ChessSoloView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChessSoloView.swift; sourceTree = "<group>"; };
 		C8C8C8C8C8C8C8C8C8C8C8C801 /* MemoryMatchSoloView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryMatchSoloView.swift; sourceTree = "<group>"; };
@@ -104,6 +105,10 @@
 		CBCBCBCBCBCBCBCBCBCBCBCB01 /* ChessThemes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChessThemes.swift; sourceTree = "<group>"; };
 		CCCCCCCCCCCCCCCCCCCCCC01 /* ChessMusic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChessMusic.swift; sourceTree = "<group>"; };
 		D0D0D0D0D0D0D0D0D0D0D0D001 /* DanfeMapView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DanfeMapView.swift; sourceTree = "<group>"; };
+		D1D1D1D1D1D1D1D1D1D1D101 /* QuizBlitzDuelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuizBlitzDuelView.swift; sourceTree = "<group>"; };
+		D5D5D5D5D5D5D5D5D5D5D501 /* BalloonPopDuelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BalloonPopDuelView.swift; sourceTree = "<group>"; };
+		D6D6D6D6D6D6D6D6D6D6D601 /* PlacesQuizDuelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlacesQuizDuelView.swift; sourceTree = "<group>"; };
+		D7D7D7D7D7D7D7D7D7D7D701 /* BaghChalDuelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BaghChalDuelView.swift; sourceTree = "<group>"; };
 		E1E1E1E1E1E1E1E1E1E1E101 /* PlacesQuizView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlacesQuizView.swift; sourceTree = "<group>"; };
 		F2F2F2F2F2F2F2F2F2F2F2F201 /* ParentDashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ParentDashboardView.swift; sourceTree = "<group>"; };
 		F5F5F5F5F5F5F5F5F5F5F501 /* RiveBhunteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RiveBhunteView.swift; sourceTree = "<group>"; };
@@ -127,6 +132,7 @@
 		222222222222222222222222 = {
 			isa = PBXGroup;
 			children = (
+				7A40B28930C395AC007AC07C /* Ghar.entitlements */,
 				333333333333333333333333,
 				444444444444444444444444 /* Products */,
 			);
@@ -157,6 +163,8 @@
 				6B6B6B6B6B6B6B6B6B6B6B01 /* KeychainStore.swift */,
 				7C7C7C7C7C7C7C7C7C7C7C01 /* AccountModels.swift */,
 				8D8D8D8D8D8D8D8D8D8D8D01 /* AuthService.swift */,
+				A1A1A1A1A1A1A1A1A1A1A1A1 /* PushManager.swift */,
+				B2B2B2B2B2B2B2B2B2B2B2B1 /* AppDelegate.swift */,
 				9E9E9E9E9E9E9E9E9E9E9E01 /* SignInView.swift */,
 				ADADADADADADADADADADADAD01 /* SyncEngine.swift */,
 				BEBEBEBEBEBEBEBEBEBEBEBE01 /* CertificateView.swift */,
@@ -309,6 +317,8 @@
 				6B6B6B6B6B6B6B6B6B6B6B02 /* KeychainStore.swift in Sources */,
 				7C7C7C7C7C7C7C7C7C7C7C02 /* AccountModels.swift in Sources */,
 				8D8D8D8D8D8D8D8D8D8D8D02 /* AuthService.swift in Sources */,
+				A1A1A1A1A1A1A1A1A1A1A1A2 /* PushManager.swift in Sources */,
+				B2B2B2B2B2B2B2B2B2B2B2B2 /* AppDelegate.swift in Sources */,
 				9E9E9E9E9E9E9E9E9E9E9E02 /* SignInView.swift in Sources */,
 				ADADADADADADADADADADADAD02 /* SyncEngine.swift in Sources */,
 				BEBEBEBEBEBEBEBEBEBEBEBE02 /* CertificateView.swift in Sources */,
@@ -450,6 +460,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
 				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = Ghar.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 17;
 				ENABLE_PREVIEWS = YES;
@@ -481,6 +492,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
 				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = Ghar.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 17;
 				ENABLE_PREVIEWS = YES;
