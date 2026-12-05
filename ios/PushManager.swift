@@ -49,6 +49,13 @@ final class PushManager: ObservableObject {
     /// the Friend Games hub, cleared after opening.
     @Published var pendingGameId: String?
 
+    /// Which child the pending game belongs to, from the notification's
+    /// child_id. A parent with two children on one device may have Child
+    /// B active when Child A is challenged — the hub uses this to switch
+    /// to the right child before opening the game, instead of finding
+    /// nothing and leaving the pending id stuck forever.
+    @Published var pendingChildId: String?
+
     /// The last token successfully registered with the server, so a
     /// sign-in/restore doesn't re-POST the same token every launch.
     private var registeredToken: String? {
@@ -279,6 +286,7 @@ final class PushManager: ObservableObject {
         gameExplicit = false
         pendingUnregister = false
         pendingGameId = nil
+        pendingChildId = nil
     }
 
     /// The system permission prompt. Parent-gated: only ever called

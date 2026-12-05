@@ -358,6 +358,11 @@ struct LeaderboardView: View {
     /// Word Scramble duels look words up by id). Nil is fine — the
     /// duel views show a "couldn't load" note instead.
     let pack: ContentPack?
+    /// Deep-link into the Friend Games hub, driven by ContentView when
+    /// the parent taps a duel-game notification. Bound to the
+    /// NavigationLink below so the tap pushes the hub from anywhere in
+    /// the app; it flips back off when the parent navigates back.
+    @Binding var showFriendGames: Bool
 
     @AppStorage("ghar.leaderboard.groupCode") private var groupCode = ""
     @AppStorage("ghar.leaderboard.nickname") private var nickname = ""
@@ -793,8 +798,11 @@ struct LeaderboardView: View {
 
             // Friend games: challenge a group-mate to chess, Bagh-Chal
             // or a duel. The hub lives here, on the leaderboard page,
-            // like the website's friends.js renderHub.
-            NavigationLink {
+            // like the website's friends.js renderHub. The link is
+            // programmatic (isActive) so a tapped duel notification
+            // can push the hub from anywhere, not only when the parent
+            // taps this row by hand.
+            NavigationLink(isActive: $showFriendGames) {
                 FriendGamesView(pack: pack)
             } label: {
                 HStack {

@@ -54,16 +54,21 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     /// The parent tapped a notification. A duel-game push carries a
-    /// game_id — hand it to PushManager so the Friend Games hub opens
-    /// that game. A streak reminder carries no game_id and just opens
-    /// the app as normal.
+    /// game_id (and the child it belongs to) — hand both to PushManager
+    /// so the app can navigate to the Friend Games hub and open that
+    /// game, even from a cold launch or another tab. A streak reminder
+    /// carries no game_id and just opens the app as normal.
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
         let info = response.notification.request.content.userInfo
         if let gameId = info["game_id"] as? String, !gameId.isEmpty {
-            await MainActor.run { PushManager.shared.pendingGameId = gameId }
+            let childId = info["child_id"] as? String
+            await MainActor.run {
+                PushManager.shared.pendingGameId = gameId
+                PushManager.shared.pendingChildId = childId
+            }
         }
     }
 }

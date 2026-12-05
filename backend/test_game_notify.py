@@ -114,8 +114,9 @@ check("challenge push sent to B", len(sent) == 1 and sent[0]["token"] == FAKE_B,
       f"sent={sent}")
 check("challenge title names challenger", "Alpha" in sent[0]["title"] and "challenged" in sent[0]["title"],
       sent[0]["title"])
-check("challenge data carries game_id + kind", sent[0]["data"].get("game_id") == gid_quiz
-      and sent[0]["data"].get("kind") == "challenge", str(sent[0]["data"]))
+check("challenge data carries game_id + kind + child_id", sent[0]["data"].get("game_id") == gid_quiz
+      and sent[0]["data"].get("kind") == "challenge"
+      and sent[0]["data"].get("child_id") == "kidB", str(sent[0]["data"]))
 
 print("== Turn push (board game) ==")
 sent.clear()
@@ -217,6 +218,18 @@ r = challenge("quiz")
 check("challenge still 200 when APNs raises", r.status_code == 200, r.text)
 check("no push recorded when APNs raises", len(sent) == 0, f"sent={sent}")
 _raise_mode["on"] = False
+
+print("== delete_account removes parent_prefs ==")
+r = client.delete("/accounts/me", headers=H(tokB))
+check("delete B account 200", r.status_code == 200, r.text)
+conn = _accounts._db()
+left = conn.execute("SELECT COUNT(*) AS n FROM parent_prefs WHERE parent_id = ?", ("p_kidB",)).fetchone()["n"]
+conn.close()
+check("parent_prefs row gone after delete_account", left == 0, f"left={left}")
+conn = _accounts._db()
+left = conn.execute("SELECT COUNT(*) AS n FROM device_tokens WHERE parent_id = ?", ("p_kidB",)).fetchone()["n"]
+conn.close()
+check("device_tokens gone after delete_account", left == 0, f"left={left}")
 
 print(f"\n{len(passed)} passed, {len(failed)} failed")
 if failed:

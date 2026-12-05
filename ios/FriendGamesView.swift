@@ -65,12 +65,33 @@ struct FriendGamesView: View {
 
     /// Open the game a tapped notification pointed at. Called after the
     /// list loads and whenever a notification arrives while the hub is
-    /// visible. Clears the pending id once the game is found.
+    /// visible. Clears the pending id once the game is found — and also
+    /// when it is NOT found, so a stale id never pops open a game later.
+    /// If the game belongs to a different child of this parent (the
+    /// notification carries that child's id), switch to that child and
+    /// reload — the next load finds it. The pending id is in-memory
+    /// (PushManager), not a UserDefaults key, so the learner switch's
+    /// wipeLocalProgress doesn't erase it mid-flight.
     private func openPendingGame() {
         guard let pending = PushManager.shared.pendingGameId else { return }
-        guard let game = games.first(where: { $0.id == pending }) else { return }
+        if let game = games.first(where: { $0.id == pending }) {
+            PushManager.shared.pendingGameId = nil
+            PushManager.shared.pendingChildId = nil
+            activeGame = game
+            return
+        }
+        if let targetChild = PushManager.shared.pendingChildId,
+           targetChild != childId,
+           let child = AuthService.shared.children.first(where: { $0.id == targetChild }) {
+            PushManager.shared.pendingChildId = nil
+            Task {
+                await SyncEngine.shared.switchToChild(childId: targetChild, name: child.name)
+                await load()
+            }
+            return
+        }
         PushManager.shared.pendingGameId = nil
-        activeGame = game
+        PushManager.shared.pendingChildId = nil
     }
 
     var body: some View {

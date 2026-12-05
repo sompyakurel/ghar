@@ -1113,6 +1113,13 @@ struct ContentView: View {
     @State private var nextUpPaywall = false
     // Tab selection: lets the dog celebration deep-link to My Ghar.
     @State private var selectedTab = 0
+    /// Deep-link into the Friend Games hub: set when the parent taps a
+    /// duel-game notification (PushManager.pendingGameId). ContentView
+    /// switches to the Leaderboard tab and pushes FriendGamesView, so
+    /// the tap lands on the game from anywhere in the app — not only
+    /// when the hub is already open. Bound down to LeaderboardView's
+    /// NavigationLink; it flips back off when the parent navigates back.
+    @State private var showFriendGames = false
     // Welcome greeting: plays the very first time a kid ever opens
     // the app, then never again (Som's call, 2026-10-20 — it used to
     // repeat on every launch, which got old fast).
@@ -1707,7 +1714,7 @@ struct ContentView: View {
 
                     // --- Tab 5: Leaderboard (family XP/streak/quiz/missions) ---
                     NavigationStack {
-                        LeaderboardView(pack: pack)
+                        LeaderboardView(pack: pack, showFriendGames: $showFriendGames)
                             .navigationTitle("Leaderboard")
                     }
                     .tabItem {
@@ -1720,6 +1727,18 @@ struct ContentView: View {
                 // next-deck guidance (website justCompleted flow).
                 .onChange(of: selectedTab) { _, tab in
                     if tab == 0 { maybeAutoplayJustCompleted() }
+                }
+                // Duel-game deep-link: tapping a notification sets
+                // pendingGameId in PushManager. Jump to the Leaderboard
+                // tab and push the Friend Games hub, from anywhere — a
+                // cold launch, Lessons, My Ghar, anywhere. The hub
+                // itself opens the pending game once its list loads.
+                // (The hub also observes pendingGameId directly, which
+                // covers the case where it is already open.)
+                .onReceive(PushManager.shared.$pendingGameId) { gameId in
+                    guard gameId != nil else { return }
+                    selectedTab = 4
+                    showFriendGames = true
                 }
                 // Coming BACK to the Lessons list after a deck: the
                 // celebration's auto-dismiss calls maybeAutoplay while

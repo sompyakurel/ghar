@@ -191,7 +191,8 @@ def _notify_game(conn, to_child_id, actor_child_id, title, body, game_id, kind, 
         for t in tokens:
             try:
                 res = send_push(t["token"], bool(t["sandbox"]), title, body,
-                                data={"game_id": game_id, "kind": kind, "game": game})
+                                data={"game_id": game_id, "kind": kind, "game": game,
+                                      "child_id": to_child_id})
             except Exception:
                 continue
             if res.get("dead"):

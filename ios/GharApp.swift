@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import UserNotifications
 
 @main
 struct GharApp: App {
@@ -59,6 +60,17 @@ struct GharApp: App {
                 // max-merge + idempotent pushes, so a background sync
                 // cut short by iOS is harmless — the next sync retries.
                 .onChange(of: scenePhase) { _, phase in
+                    // A push sets the icon badge to 1 — clear it whenever
+                    // the app comes to the front. This is the reliable
+                    // spot under the SwiftUI scene lifecycle: the
+                    // AppDelegate's applicationDidBecomeActive doesn't
+                    // fire dependably when the app is driven by a
+                    // WindowGroup, so the badge could stick after the
+                    // parent had already seen the notification. (The
+                    // AppDelegate also clears it; both are idempotent.)
+                    if phase == .active {
+                        Task { try? await UNUserNotificationCenter.current().setBadgeCount(0) }
+                    }
                     if phase == .active || phase == .background {
                         Task { await sync.syncNow() }
                     }

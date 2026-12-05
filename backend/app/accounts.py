@@ -3038,8 +3038,11 @@ def delete_account(request: Request):
         conn.execute("DELETE FROM children WHERE parent_id = ?", (parent["id"],))
         conn.execute("DELETE FROM sessions WHERE parent_id = ?", (parent["id"],))
         # Streak reminders stop too: the parent's device tokens go, so
-        # no phone keeps getting reminders for a deleted account.
+        # no phone keeps getting reminders for a deleted account. The
+        # game-notification opt-in (parent_prefs) goes with them —
+        # otherwise an orphan row would linger for a deleted parent.
         conn.execute("DELETE FROM device_tokens WHERE parent_id = ?", (parent["id"],))
+        conn.execute("DELETE FROM parent_prefs WHERE parent_id = ?", (parent["id"],))
         conn.execute("DELETE FROM magic_links WHERE parent_id = ?", (parent["id"],))
         conn.execute("DELETE FROM signin_codes WHERE email = ?", (parent["email"],))
         conn.execute("DELETE FROM signin_log WHERE parent_id = ?", (parent["id"],))
