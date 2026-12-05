@@ -577,6 +577,18 @@ def _db() -> sqlite3.Connection:
                PRIMARY KEY (child_id, day),
                FOREIGN KEY (child_id) REFERENCES children(id))"""
     )
+    # Per-parent notification preferences, separate from the device
+    # token itself. game_notify gates duel-game pushes (challenge /
+    # your-turn / result); the streak reminder is gated client-side
+    # by the token only existing while its toggle is on. A parent who
+    # wants streaks but not game pings (or the reverse) gets exactly
+    # what they asked for.
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS parent_prefs (
+               parent_id TEXT PRIMARY KEY,
+               game_notify INTEGER NOT NULL DEFAULT 0,
+               FOREIGN KEY (parent_id) REFERENCES parents(id))"""
+    )
     conn.commit()
     _SCHEMA_READY = True
     return conn
@@ -1729,6 +1741,50 @@ def unregister_device_token(request: Request, token: str = ""):
             )
         conn.commit()
         return {"ok": True}
+    finally:
+        conn.close()
+
+
+class GameNotifyIn(BaseModel):
+    enabled: bool
+
+
+@router.get("/game-notifications")
+def get_game_notifications(request: Request):
+    """Whether this parent opted into duel-game pushes (challenge /
+    your-turn / result). The app reads it on sign-in so the toggle
+    matches across devices. Defaults to off. `set` says whether the
+    parent ever chose — the app defaults game notifications ON when
+    notifications are already allowed and no choice was ever made,
+    and must not mistake 'never set' for 'explicitly off'."""
+    conn = _db()
+    try:
+        parent = _parent_from_session(conn, request)
+        row = conn.execute(
+            "SELECT game_notify FROM parent_prefs WHERE parent_id = ?",
+            (parent["id"],),
+        ).fetchone()
+        return {"enabled": bool(row["game_notify"]) if row else False,
+                "set": row is not None}
+    finally:
+        conn.close()
+
+
+@router.post("/game-notifications")
+def set_game_notifications(body: GameNotifyIn, request: Request):
+    """Opt this parent into (or out of) duel-game pushes. The device
+    token itself is registered separately; this flag only decides
+    whether game pushes are sent to it."""
+    conn = _db()
+    try:
+        parent = _parent_from_session(conn, request)
+        conn.execute(
+            """INSERT INTO parent_prefs (parent_id, game_notify) VALUES (?, ?)
+               ON CONFLICT(parent_id) DO UPDATE SET game_notify = excluded.game_notify""",
+            (parent["id"], 1 if body.enabled else 0),
+        )
+        conn.commit()
+        return {"ok": True, "enabled": body.enabled}
     finally:
         conn.close()
 

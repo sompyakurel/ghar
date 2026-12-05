@@ -42,10 +42,28 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     /// Show the banner (with sound) even when the app is in the
     /// foreground, so a parent using the app still sees the reminder.
+    /// This is the in-app pop-up for a duel-game push: if the player
+    /// is already in the app, the banner slides down from the top;
+    /// if they are not, iOS shows the same notification on the lock
+    /// screen / Notification Center instead.
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
         [.banner, .sound, .badge]
+    }
+
+    /// The parent tapped a notification. A duel-game push carries a
+    /// game_id — hand it to PushManager so the Friend Games hub opens
+    /// that game. A streak reminder carries no game_id and just opens
+    /// the app as normal.
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        let info = response.notification.request.content.userInfo
+        if let gameId = info["game_id"] as? String, !gameId.isEmpty {
+            await MainActor.run { PushManager.shared.pendingGameId = gameId }
+        }
     }
 }

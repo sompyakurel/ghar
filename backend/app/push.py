@@ -55,8 +55,13 @@ def _provider_token(key_id: str, team_id: str, p8: str) -> str:
     )
 
 
-def send_push(token: str, sandbox: bool, title: str, body: str) -> dict:
+def send_push(token: str, sandbox: bool, title: str, body: str, data: dict | None = None) -> dict:
     """Send one alert to one device token.
+
+    `data` carries custom top-level keys (outside "aps") for the app
+    to act on — duel-game pushes pass {"game_id", "kind", "game"}
+    so tapping the notification opens that game. Streak reminders
+    pass nothing.
 
     Returns {"ok": bool, "status": int, "reason": str|None,
     "dead": bool} — dead=True means the token must be deleted.
@@ -66,6 +71,8 @@ def send_push(token: str, sandbox: bool, title: str, body: str) -> dict:
     url = (APNS_SANDBOX if sandbox else APNS_PROD) + token
     payload = {"aps": {"alert": {"title": title, "body": body},
                        "sound": "default", "badge": 1}}
+    if data:
+        payload.update(data)
     headers = {
         "authorization": f"bearer {provider_token}",
         "apns-topic": BUNDLE_ID,

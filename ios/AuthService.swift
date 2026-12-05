@@ -215,10 +215,15 @@ final class AuthService: ObservableObject {
         self.email = email
         self.children = children
         isSignedIn = true
-        // Streak reminders: if the parent has them on and iOS already
-        // gave us a token, send it now that we're signed in. No-ops
-        // when reminders are off or the token is already registered.
-        Task { await PushManager.shared.registerIfNeeded() }
+        // Streak reminders + duel-game notifications: if the parent has
+        // either on and iOS already gave us a token, send it now that
+        // we're signed in. No-ops when both are off or the token is
+        // already registered. The game opt-in is also synced from the
+        // server so the toggle matches across devices.
+        Task {
+            await PushManager.shared.syncGamePref()
+            await PushManager.shared.registerIfNeeded()
+        }
     }
 
     private func clearLocalSession() {

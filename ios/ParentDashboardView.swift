@@ -32,6 +32,8 @@ struct ParentDashboardView: View {
     // notifications are denied in Settings (toggle can't deliver then).
     @State private var remindersOn = PushManager.shared.isEnabled
     @State private var permissionDenied = false
+    @State private var gameNotificationsOn = PushManager.shared.isGameEnabled
+    @State private var gamePermissionDenied = false
 
     // MARK: - Lookups (from the pack + the unified shop catalog)
 
@@ -239,6 +241,7 @@ struct ParentDashboardView: View {
                     childCard(child)
                 }
                 streakReminderCard()
+                gameNotificationsCard()
             }
             .padding()
         }
@@ -265,6 +268,28 @@ struct ParentDashboardView: View {
                 }
             }
         }
+        .onChange(of: gameNotificationsOn) { _, newValue in
+            Task {
+                if newValue {
+                    // Same permission-first flow as streak reminders.
+                    // Skip when it's already on — turning on streak
+                    // reminders can default game notifications on in the
+                    // background, and re-enabling would just re-POST.
+                    guard !PushManager.shared.isGameEnabled else { return }
+                    let ok = await PushManager.shared.enableGame()
+                    if !ok {
+                        gameNotificationsOn = false
+                        gamePermissionDenied = true
+                    } else {
+                        gamePermissionDenied = false
+                    }
+                } else if PushManager.shared.isGameEnabled {
+                    await PushManager.shared.disableGame()
+                    gamePermissionDenied = false
+                }
+            }
+        }
+        .onReceive(PushManager.shared.$isGameEnabled) { gameNotificationsOn = $0 }
         .task {
             // If the parent denied notifications in Settings, the toggle
             // can't deliver — show it off with the Settings note.
@@ -272,8 +297,12 @@ struct ParentDashboardView: View {
             if status == .denied {
                 remindersOn = false
                 permissionDenied = true
+                gameNotificationsOn = false
+                gamePermissionDenied = true
             } else {
                 remindersOn = PushManager.shared.isEnabled
+                await PushManager.shared.syncGamePref()
+                gameNotificationsOn = PushManager.shared.isGameEnabled
             }
         }
     }
@@ -293,6 +322,32 @@ struct ParentDashboardView: View {
                 .foregroundStyle(.secondary)
             if permissionDenied {
                 Text("Notifications are off for Ghar — turn them on in Settings to get reminders.")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding()
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+
+    // MARK: - Duel-game notifications (2026-12-04)
+
+    /// The parent's opt-in for friend-game pushes: a challenge, your
+    /// turn in a board game, or a duel result. Separate from streak
+    /// reminders — the server only sends these when this toggle is on
+    /// (parent_prefs.game_notify). The notification lands on the
+    /// player's own phone and says 'your turn', and tapping it opens
+    /// that game.
+    private func gameNotificationsCard() -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Game notifications", isOn: $gameNotificationsOn)
+                .font(.headline)
+            Text("Get a notification when a friend challenges your child, when it's their turn in Chess or Bagh-Chal, or when a duel finishes. Tap it to jump straight into that game. On by default once notifications are allowed — turn it off here any time.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            if gamePermissionDenied {
+                Text("Notifications are off for Ghar — turn them on in Settings to get game alerts.")
                     .font(.subheadline)
                     .foregroundStyle(.orange)
             }

@@ -50,6 +50,29 @@ struct FriendGamesView: View {
         (friends?.members ?? []).filter { !$0.isMe }
     }
 
+    /// The most recent game waiting on this player: a board game where
+    /// it's my move, or a duel where the opponent has played and I
+    /// haven't. Drives the in-app 'your turn' banner at the top of the
+    /// hub — the in-app half of the game-notification pair (the push is
+    /// the half for when the app isn't open).
+    private var actionGame: FriendGame? {
+        games.filter { game in
+            guard game.status == "active" else { return false }
+            if game.kind == .board { return game.myTurn == true }
+            return game.opponentPlayed == true && game.iPlayed != true
+        }.max(by: { ($0.updatedAt ?? 0) < ($1.updatedAt ?? 0) })
+    }
+
+    /// Open the game a tapped notification pointed at. Called after the
+    /// list loads and whenever a notification arrives while the hub is
+    /// visible. Clears the pending id once the game is found.
+    private func openPendingGame() {
+        guard let pending = PushManager.shared.pendingGameId else { return }
+        guard let game = games.first(where: { $0.id == pending }) else { return }
+        PushManager.shared.pendingGameId = nil
+        activeGame = game
+    }
+
     var body: some View {
         Group {
             if !isSignedIn {
@@ -143,6 +166,25 @@ struct FriendGamesView: View {
                         }
                     }
                     Section("Your games") {
+                        if let action = actionGame {
+                            Button {
+                                activeGame = action
+                            } label: {
+                                HStack {
+                                    Text("🟢 Your turn in \(action.gameID?.name ?? action.game) vs \(action.opponent.nickname)")
+                                        .font(.subheadline).bold()
+                                    Spacer()
+                                    Text("Play")
+                                        .font(.subheadline).bold()
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color.accentColor)
+                                        .foregroundStyle(.white)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
                         if games.isEmpty {
                             Text("No games yet — challenge a friend above!")
                                 .foregroundStyle(.secondary)
@@ -158,6 +200,7 @@ struct FriendGamesView: View {
         }
         .navigationTitle("Play with friends")
         .task { await load() }
+        .onReceive(PushManager.shared.$pendingGameId) { _ in openPendingGame() }
         .sheet(item: $activeGame) { game in
             FriendGamePlayView(game: game, pack: pack, onDone: { Task { await load() } })
         }
@@ -184,6 +227,9 @@ struct FriendGamesView: View {
             errorMessage = (error as? AuthError)?.message ?? "Couldn't load your friend games. Check your connection."
         }
         loading = false
+        // A tapped game notification may have arrived before the list
+        // loaded — open it now that we know the games.
+        openPendingGame()
     }
 
     private func challenge() async {

@@ -62,3 +62,7 @@ jobs:
       - name: Run streak reminder tests
         working-directory: backend
         run: python test_streak.py
+
+      - name: Run duel-game notification tests
+        working-directory: backend
+        run: python test_game_notify.py

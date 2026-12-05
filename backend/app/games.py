@@ -42,10 +42,19 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from .accounts import _db, _effective_unlocked, _parent_from_session, _child_of_parent
+from .push import send_push
 
 router = APIRouter(prefix="/accounts", tags=["friend-games"])
 
 BOARD_GAMES = {"chess", "baghchal"}
+
+# Display names for push notifications, player-directed: the
+# notification lands on the player's own phone, so it says 'your
+# turn', never 'your child's turn'.
+GAME_DISPLAY = {"quiz": "Quiz Blitz", "balloon": "Balloon Pop",
+                "memory": "Memory Match", "scramble": "Scramble",
+                "places": "Places Quiz", "chess": "Chess",
+                "baghchal": "Bagh-Chal"}
 DUEL_GAMES = {"quiz", "balloon", "memory", "scramble", "places"}
 ALL_GAMES = BOARD_GAMES | DUEL_GAMES
 
@@ -143,6 +152,53 @@ def _identity(conn, child_id):
 def _nickname(conn, child_id):
     row = _identity(conn, child_id)
     return (row["nickname"] if row else "") or "Learner"
+
+
+def _notify_game(conn, to_child_id, actor_child_id, title, body, game_id, kind, game):
+    """Send a duel-game push to one child's parent's devices (2026-12-04).
+
+    The notification is player-directed — it lands on the player's own
+    phone, so the copy says 'your turn', never 'your child's turn'.
+    It only fires when that parent opted into game notifications
+    (parent_prefs.game_notify); a parent who never opted in, or who
+    only has streak reminders on, gets nothing. Same-parent games
+    (two children of one parent) never notify — that would ping the
+    parent about their own child's game. A push failure never fails
+    the game action that triggered it; dead tokens are deleted like
+    the streak sender does. Call AFTER the game row is committed.
+    """
+    try:
+        row = conn.execute(
+            "SELECT parent_id FROM children WHERE id = ?", (to_child_id,)
+        ).fetchone()
+        if not row:
+            return
+        actor = conn.execute(
+            "SELECT parent_id FROM children WHERE id = ?", (actor_child_id,)
+        ).fetchone()
+        if actor and actor["parent_id"] == row["parent_id"]:
+            return  # Same parent, same device — no ping about your own game.
+        pref = conn.execute(
+            "SELECT game_notify FROM parent_prefs WHERE parent_id = ?",
+            (row["parent_id"],),
+        ).fetchone()
+        if not pref or not pref["game_notify"]:
+            return
+        tokens = conn.execute(
+            "SELECT token, sandbox FROM device_tokens WHERE parent_id = ?",
+            (row["parent_id"],),
+        ).fetchall()
+        for t in tokens:
+            try:
+                res = send_push(t["token"], bool(t["sandbox"]), title, body,
+                                data={"game_id": game_id, "kind": kind, "game": game})
+            except Exception:
+                continue
+            if res.get("dead"):
+                conn.execute("DELETE FROM device_tokens WHERE token = ?", (t["token"],))
+        conn.commit()
+    except Exception:
+        return
 
 
 def _grant_reward(conn, child_id, game_id, xp):
@@ -432,6 +488,10 @@ def create_game(child_id: str, body: CreateGameIn, request: Request):
         )
         conn.commit()
         game = conn.execute("SELECT * FROM friend_games WHERE id = ?", (gid,)).fetchone()
+        _notify_game(conn, body.opponent_child_id, child_id,
+                     f"{_nickname(conn, child_id)} challenged you!",
+                     f"{_nickname(conn, child_id)} wants a {GAME_DISPLAY.get(body.game, body.game)} duel. Tap to play!",
+                     gid, "challenge", body.game)
         return _public(conn, game, child_id, detail=True)
     finally:
         conn.close()
@@ -653,6 +713,27 @@ def post_move(child_id: str, game_id: str, body: MoveIn, request: Request):
             )
         conn.commit()
         game = conn.execute("SELECT * FROM friend_games WHERE id = ?", (game_id,)).fetchone()
+        other = game["opponent"] if child_id == game["challenger"] else game["challenger"]
+        name = GAME_DISPLAY.get(game["game"], game["game"])
+        me = _nickname(conn, child_id)
+        if game["status"] == "finished":
+            winner = game["winner"]
+            if winner == "draw":
+                _notify_game(conn, other, child_id, f"It's a draw in {name}!",
+                             f"Your {name} game against {me} ended in a draw.",
+                             game_id, "finished", game["game"])
+            elif winner == other:
+                _notify_game(conn, other, child_id, f"You won {name}!",
+                             f"You beat {me} in {name}!",
+                             game_id, "finished", game["game"])
+            else:
+                _notify_game(conn, other, child_id, f"{me} won the {name} game",
+                             f"{me} beat you in {name}. Tap to see the board.",
+                             game_id, "finished", game["game"])
+        else:
+            _notify_game(conn, other, child_id, f"Your turn in {name}!",
+                         f"{me} just played in {name}. Your move!",
+                         game_id, "turn", game["game"])
         return _public(conn, game, child_id, detail=True)
     finally:
         conn.close()
@@ -707,6 +788,27 @@ def post_result(child_id: str, game_id: str, body: ResultIn, request: Request):
             _finish(conn, game, winner)
             conn.commit()
             game = conn.execute("SELECT * FROM friend_games WHERE id = ?", (game_id,)).fetchone()
+        other = game["opponent"] if child_id == game["challenger"] else game["challenger"]
+        name = GAME_DISPLAY.get(game["game"], game["game"])
+        me = _nickname(conn, child_id)
+        if game["status"] == "finished":
+            winner = game["winner"]
+            if winner == "draw":
+                _notify_game(conn, other, child_id, f"It's a draw in {name}!",
+                             f"Your {name} duel against {me} ended in a draw.",
+                             game_id, "finished", game["game"])
+            elif winner == other:
+                _notify_game(conn, other, child_id, f"You won {name}!",
+                             f"You beat {me} in {name}!",
+                             game_id, "finished", game["game"])
+            else:
+                _notify_game(conn, other, child_id, f"{me} won the {name} duel",
+                             f"{me} beat you in {name}. Tap to see the result.",
+                             game_id, "finished", game["game"])
+        else:
+            _notify_game(conn, other, child_id, f"{me} finished {name}!",
+                         f"{me} played their round — now it's your turn!",
+                         game_id, "turn", game["game"])
         return _public(conn, game, child_id, detail=True)
     finally:
         conn.close()
@@ -725,6 +827,10 @@ def resign(child_id: str, game_id: str, request: Request):
         _finish(conn, game, winner, reason="resign")
         conn.commit()
         game = conn.execute("SELECT * FROM friend_games WHERE id = ?", (game_id,)).fetchone()
+        _notify_game(conn, winner, child_id,
+                     f"{_nickname(conn, child_id)} resigned",
+                     f"{_nickname(conn, child_id)} resigned from {GAME_DISPLAY.get(game['game'], game['game'])} — you won!",
+                     game_id, "finished", game["game"])
         return _public(conn, game, child_id, detail=True)
     finally:
         conn.close()
@@ -799,6 +905,10 @@ def rematch(child_id: str, game_id: str, request: Request):
             conn.rollback()
             raise HTTPException(status_code=409, detail="This game was already rematched")
         new_game = conn.execute("SELECT * FROM friend_games WHERE id = ?", (gid,)).fetchone()
+        _notify_game(conn, other, child_id,
+                     f"{_nickname(conn, child_id)} challenged you to a rematch!",
+                     f"Rematch in {GAME_DISPLAY.get(game['game'], game['game'])} — tap to play!",
+                     gid, "challenge", game["game"])
         return _public(conn, new_game, child_id, detail=True)
     finally:
         conn.close()
