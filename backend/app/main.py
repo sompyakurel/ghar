@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from .schemas import ContentPack
 from .leaderboard import router as leaderboard_router
 from .calendar import router as calendar_router
-from .accounts import router as accounts_router
+from .accounts import router as accounts_router, admin_router as streak_admin_router
 from .apple_pay import router as apple_router
 from .ask import router as ask_router
 from .games import router as games_router
@@ -83,6 +83,7 @@ app.include_router(leaderboard_router)
 # use). calendar.py stays in the repo, unused, if the TV ever returns
 # — behind an unguessable address next time.
 app.include_router(accounts_router)
+app.include_router(streak_admin_router)
 app.include_router(apple_router)
 app.include_router(ask_router)
 app.include_router(games_router)

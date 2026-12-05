@@ -4,3 +4,5 @@ pydantic>=2.0
 python-chess>=1.10
 stripe>=16.0
 app-store-server-library>=3.1
+httpx[http2]>=0.28
+PyJWT[crypto]>=2.10

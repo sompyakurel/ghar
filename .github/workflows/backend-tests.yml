@@ -55,3 +55,7 @@ jobs:
         env:
           DB_PATH: /tmp/apple-test.db
         run: python test_apple.py
+
+      - name: Run streak reminder tests
+        working-directory: backend
+        run: python test_streak.py

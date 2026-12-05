@@ -1,0 +1,28 @@
+# Streak reminders (2026-12-04): once a day at 7:07 PM Eastern, call the
+# backend's admin endpoint, which sends a push to each parent whose
+# child has a live streak at risk (practiced yesterday, not today).
+# Two cron entries because GitHub Actions cron is UTC and Eastern
+# switches between EDT (UTC-4) and EST (UTC-5): only one of them fires
+# at 19:07 ET on any given day, and the endpoint no-ops outside the
+# 19:00 Eastern hour, so a double fire is harmless. The minute :07
+# avoids the top-of-hour queue delay. The secret is the same
+# STREAK_CRON_SECRET set as a Fly secret (and here as a GitHub secret).
+name: Streak reminders
+on:
+  schedule:
+    - cron: "7 23 * * *" # 19:07 EDT (UTC-4)
+    - cron: "7 0 * * *" # 19:07 EST (UTC-5)
+  workflow_dispatch:
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger streak reminders
+        run: |
+          code=$(curl -s -o /tmp/resp.json -w "%{http_code}" -X POST \
+            https://backend-patient-wave-3724.fly.dev/admin/streak-reminders \
+            -H "X-Cron-Secret: ${{ secrets.STREAK_CRON_SECRET }}" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          echo "HTTP $code"; cat /tmp/resp.json
+          test "$code" = "200"

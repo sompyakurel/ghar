@@ -49,8 +49,14 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from .profanity import is_blocked
+from .push import send_push
 
 router = APIRouter(prefix="/accounts", tags=["accounts"])
+
+# Streak reminders (2026-12-04): the once-a-day cron endpoint lives on
+# its own router — it is authenticated by a shared secret, not a parent
+# session, so it does not belong under /accounts.
+admin_router = APIRouter(prefix="/admin", tags=["admin"])
 
 # Same DB file as the leaderboard.
 DB_PATH = Path(os.environ.get("DB_PATH", Path(__file__).parent / "data" / "leaderboard.db"))
@@ -546,6 +552,29 @@ def _db() -> sqlite3.Connection:
                english TEXT NOT NULL DEFAULT '',
                devanagari TEXT NOT NULL DEFAULT '',
                updated_at REAL NOT NULL,
+               FOREIGN KEY (child_id) REFERENCES children(id))"""
+    )
+    # Streak reminders (added 2026-12-04): a parent's APNs device
+    # tokens, and a per-child-per-day guard so a child is reminded
+    # at most once a day. Tokens are keyed to the PARENT (the account
+    # holder), never to a child — the notification goes to the parent's
+    # phone. A token belongs to exactly one parent at a time; registering
+    # it under a new parent removes it from the old one.
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS device_tokens (
+               parent_id TEXT NOT NULL,
+               token TEXT NOT NULL,
+               sandbox INTEGER NOT NULL DEFAULT 0,
+               updated_at REAL NOT NULL,
+               PRIMARY KEY (parent_id, token),
+               FOREIGN KEY (parent_id) REFERENCES parents(id))"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS reminder_log (
+               child_id TEXT NOT NULL,
+               day TEXT NOT NULL,
+               sent_at REAL NOT NULL,
+               PRIMARY KEY (child_id, day),
                FOREIGN KEY (child_id) REFERENCES children(id))"""
     )
     conn.commit()
@@ -1072,6 +1101,18 @@ def sign_out(request: Request):
         token = auth[7:].strip()
         conn = _db()
         try:
+            # Streak reminders (2026-12-04): a sign-out also unregisters
+            # the parent's devices, so a signed-out phone stops getting
+            # reminders. Look the parent up from the session first.
+            row = conn.execute(
+                "SELECT parent_id FROM sessions WHERE token = ?",
+                (_hash_token(token),),
+            ).fetchone()
+            if row:
+                conn.execute(
+                    "DELETE FROM device_tokens WHERE parent_id = ?",
+                    (row["parent_id"],),
+                )
             conn.execute("DELETE FROM sessions WHERE token = ?", (_hash_token(token),))
             conn.commit()
         finally:
@@ -1619,6 +1660,163 @@ def save_streak(child_id: str, body: StreakIn, request: Request):
         )
         conn.commit()
         return {"ok": True, "count": count, "last_day": last_day}
+    finally:
+        conn.close()
+
+
+# --- Streak reminders: device tokens + the daily cron (2026-12-04) ---
+# Device tokens: the parent's APNs token, registered by the iOS app
+# (Push Notifications capability). The token is keyed to the parent,
+# not the child — the reminder goes to the parent's phone.
+
+_DEVICE_TOKEN_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+class DeviceTokenIn(BaseModel):
+    token: str = Field("", max_length=64)
+    sandbox: bool = False
+
+
+@router.post("/device-token")
+def register_device_token(body: DeviceTokenIn, request: Request):
+    """Register (or refresh) the parent's APNs device token.
+
+    Called by the iOS app when it receives a device token, and again
+    when the parent turns streak reminders on. A token belongs to
+    exactly one parent: registering it here removes it from any other
+    parent (e.g. after a sign-out on a shared device).
+    """
+    token = body.token.strip().lower()
+    if not _DEVICE_TOKEN_RE.match(token):
+        raise HTTPException(status_code=422, detail="Invalid device token")
+    conn = _db()
+    try:
+        parent = _parent_from_session(conn, request)
+        # One token, one parent.
+        conn.execute("DELETE FROM device_tokens WHERE token = ?", (token,))
+        conn.execute(
+            """INSERT INTO device_tokens (parent_id, token, sandbox, updated_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(parent_id, token) DO UPDATE SET
+                 sandbox = excluded.sandbox, updated_at = excluded.updated_at""",
+            (parent["id"], token, 1 if body.sandbox else 0, time.time()),
+        )
+        conn.commit()
+        return {"ok": True}
+    finally:
+        conn.close()
+
+
+@router.delete("/device-token")
+def unregister_device_token(request: Request, token: str = ""):
+    """Remove a device token (or all of the parent's tokens).
+
+    Called when the parent turns streak reminders off. A token with no
+    parent stops receiving reminders. Sign-out unregisters tokens
+    server-side, so the app does not need to call this on sign-out.
+    """
+    conn = _db()
+    try:
+        parent = _parent_from_session(conn, request)
+        if token:
+            conn.execute(
+                "DELETE FROM device_tokens WHERE parent_id = ? AND token = ?",
+                (parent["id"], token.strip().lower()),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM device_tokens WHERE parent_id = ?", (parent["id"],)
+            )
+        conn.commit()
+        return {"ok": True}
+    finally:
+        conn.close()
+
+
+class StreakReminderIn(BaseModel):
+    force: bool = False
+
+
+def _cron_secret_ok(request: Request) -> bool:
+    """The shared secret for the admin cron endpoint. Fails closed when
+    the STREAK_CRON_SECRET env var is not set."""
+    expected = os.environ.get("STREAK_CRON_SECRET", "")
+    if not expected:
+        return False
+    return secrets.compare_digest(request.headers.get("x-cron-secret", ""), expected)
+
+
+@admin_router.post("/streak-reminders")
+def run_streak_reminders(body: StreakReminderIn, request: Request):
+    """Send today's streak reminders (7 PM Eastern, once per child).
+
+    A child is at risk when their streak is live (count > 0) and their
+    last active day was yesterday — they practiced yesterday, not
+    today, so the streak breaks if they skip today. The reminder goes
+    to the parent's registered devices, at most once per child per day.
+    The 7 PM gate keeps an off-schedule call a no-op; force=true is
+    the manual test trigger.
+    """
+    if not _cron_secret_ok(request):
+        raise HTTPException(status_code=401, detail="Bad cron secret")
+    from datetime import datetime, timedelta
+
+    now_et = datetime.now(_EASTERN)
+    today = now_et.strftime("%Y-%m-%d")
+    yesterday = (now_et - timedelta(days=1)).strftime("%Y-%m-%d")
+    if not body.force and now_et.hour != 19:
+        return {"ok": True, "skipped": "not 7pm ET", "hour": now_et.hour}
+    conn = _db()
+    try:
+        rows = conn.execute(
+            """SELECT c.id AS child_id, c.name AS name, c.parent_id AS parent_id,
+                      s.count AS streak_count
+               FROM children c JOIN streaks s ON s.child_id = c.id
+               WHERE s.count > 0 AND s.last_day = ? AND s.daily_done != ?""",
+            (yesterday, today),
+        ).fetchall()
+        sent, already, no_token = 0, 0, 0
+        errors = []
+        for r in rows:
+            logged = conn.execute(
+                "SELECT 1 FROM reminder_log WHERE child_id = ? AND day = ?",
+                (r["child_id"], today),
+            ).fetchone()
+            if logged:
+                already += 1
+                continue
+            tokens = conn.execute(
+                "SELECT token, sandbox FROM device_tokens WHERE parent_id = ?",
+                (r["parent_id"],),
+            ).fetchall()
+            if not tokens:
+                no_token += 1
+                continue
+            text = (
+                f"{r['name']}'s {r['streak_count']}-day streak is at risk — "
+                "they haven't practiced today yet"
+            )
+            attempted = False
+            for t in tokens:
+                try:
+                    res = send_push(t["token"], bool(t["sandbox"]), "Ghar", text)
+                except Exception as e:  # APNs down / misconfigured: log, move on
+                    errors.append(f"{r['child_id']}: {type(e).__name__}: {e}")
+                    continue
+                attempted = True
+                if res.get("dead"):
+                    conn.execute(
+                        "DELETE FROM device_tokens WHERE token = ?", (t["token"],)
+                    )
+            if attempted:
+                conn.execute(
+                    "INSERT OR IGNORE INTO reminder_log (child_id, day, sent_at) VALUES (?, ?, ?)",
+                    (r["child_id"], today, time.time()),
+                )
+                sent += 1
+        conn.commit()
+        return {"ok": True, "sent": sent, "already_sent": already,
+                "no_token": no_token, "errors": errors}
     finally:
         conn.close()
 
