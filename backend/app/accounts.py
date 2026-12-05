@@ -2868,6 +2868,7 @@ def delete_child(child_id: str, request: Request):
         conn.execute("DELETE FROM shop WHERE child_id = ?", (child_id,))
         conn.execute("DELETE FROM mystery WHERE child_id = ?", (child_id,))
         conn.execute("DELETE FROM streaks WHERE child_id = ?", (child_id,))
+        conn.execute("DELETE FROM reminder_log WHERE child_id = ?", (child_id,))
         conn.execute("DELETE FROM map_found WHERE child_id = ?", (child_id,))
         conn.execute("DELETE FROM map_state WHERE child_id = ?", (child_id,))
         conn.execute("DELETE FROM deck_rewards WHERE child_id = ?", (child_id,))
@@ -2961,6 +2962,7 @@ def delete_account(request: Request):
             conn.execute(f"DELETE FROM spend_keys WHERE child_id IN ({ph})", child_ids)
             conn.execute(f"DELETE FROM ask_log WHERE child_id IN ({ph})", child_ids)
             conn.execute(f"DELETE FROM xp_daily WHERE child_id IN ({ph})", child_ids)
+            conn.execute(f"DELETE FROM reminder_log WHERE child_id IN ({ph})", child_ids)
             # Public board rows for this family's children go too
             # (audit M4) - same ownership rule as delete_child.
             if conn.execute("SELECT name FROM sqlite_master WHERE type='table'"
@@ -2979,6 +2981,9 @@ def delete_account(request: Request):
                          (parent["id"],))
         conn.execute("DELETE FROM children WHERE parent_id = ?", (parent["id"],))
         conn.execute("DELETE FROM sessions WHERE parent_id = ?", (parent["id"],))
+        # Streak reminders stop too: the parent's device tokens go, so
+        # no phone keeps getting reminders for a deleted account.
+        conn.execute("DELETE FROM device_tokens WHERE parent_id = ?", (parent["id"],))
         conn.execute("DELETE FROM magic_links WHERE parent_id = ?", (parent["id"],))
         conn.execute("DELETE FROM signin_codes WHERE email = ?", (parent["email"],))
         conn.execute("DELETE FROM signin_log WHERE parent_id = ?", (parent["id"],))

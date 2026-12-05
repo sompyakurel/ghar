@@ -468,11 +468,17 @@ final class SyncEngine: ObservableObject {
     /// Wipe this device's progress. Every "ghar." key goes, EXCEPT the
     /// Premium flag — the $7.99 unlock belongs to the Apple ID, not
     /// the account, and the app re-derives it from StoreKit
-    /// entitlements on the next launch. Used on learner switch and
-    /// sign-out (the server holds the progress, so it comes back).
+    /// entitlements on the next launch — and EXCEPT the push-reminder
+    /// keys. Those belong to the parent (one token, one opt-in per
+    /// device), not to a learner, so a learner switch must not wipe
+    /// them — wiping would flip the dashboard toggle OFF on the next
+    /// launch while the token stays registered on the server. Sign-out
+    /// clears them separately via PushManager.resetForSignOut().
+    /// Used on learner switch and sign-out (the server holds the
+    /// progress, so it comes back).
     func wipeLocalProgress() {
         for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("ghar.") {
-            if key != "ghar.premium.unlocked" {
+            if key != "ghar.premium.unlocked" && !key.hasPrefix("ghar.push.") {
                 defaults.removeObject(forKey: key)
             }
         }

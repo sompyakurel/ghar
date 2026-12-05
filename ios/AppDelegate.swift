@@ -16,6 +16,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         return true
     }
 
+    func applicationDidBecomeActive(_ application: UIApplication) {
+        // A streak reminder sets the icon badge to 1 — clear it whenever
+        // the app comes to the front, so the red badge doesn't stick
+        // after the parent has seen the reminder.
+        Task { try? await UNUserNotificationCenter.current().setBadgeCount(0) }
+    }
+
     func application(
         _ application: UIApplication,
         didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
