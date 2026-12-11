@@ -192,6 +192,8 @@ struct DanfeMapView: View {
     @State private var peakInfo: MapPeak?
     @State private var showingPaywall = false
     @State private var showingCompletion = false
+    @State private var pendingCompletion = false
+    @State private var ttsFallbackWork: DispatchWorkItem?
     @State private var completionTreasure: String?
     @State private var player: AVQueuePlayer?
     @State private var mapZoom: CGFloat = 1.0
@@ -306,7 +308,17 @@ struct DanfeMapView: View {
         // the voice. The player outlives the sheet otherwise, so the
         // clip kept talking after the card was gone.
         .onChange(of: selectedPlace) { _, newValue in
-            if newValue == nil { stopAudio() }
+            if newValue == nil {
+                stopAudio()
+                // The completion alert is queued until the fact sheet is gone —
+                // an alert fired while a sheet is presenting is silently dropped.
+                if pendingCompletion {
+                    pendingCompletion = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                        showingCompletion = true
+                    }
+                }
+            }
         }
         .alert("🏔️ \(provinceInfo?.name ?? "") Province", isPresented: Binding(
             get: { provinceInfo != nil },
@@ -334,6 +346,9 @@ struct DanfeMapView: View {
         .onDisappear {
             danfeFlightTask?.cancel()
             danfeFlightTask = nil
+            flyTarget = nil
+            ttsFallbackWork?.cancel()
+            ttsFallbackWork = nil
             stopAudio()
         }
         .alert("🎉 Congratulations!", isPresented: $showingCompletion) {
@@ -661,7 +676,11 @@ struct DanfeMapView: View {
             Task { await postMystery(pick.id) }
         }
         pushMapExplorer()
-        showingCompletion = true
+        if selectedPlace != nil {
+            pendingCompletion = true
+        } else {
+            showingCompletion = true
+        }
     }
 
     // MARK: - Audio (recorded clips when bundled, phone voice otherwise)
@@ -671,6 +690,8 @@ struct DanfeMapView: View {
     /// and before starting a new clip, so a tap never overlaps the
     /// previous place's voice.
     private func stopAudio() {
+        ttsFallbackWork?.cancel()
+        ttsFallbackWork = nil
         player?.pause()
         player = nil
         NepaliSpeaker.stop()
@@ -691,9 +712,11 @@ struct DanfeMapView: View {
             player?.play()
         } else {
             NepaliSpeaker.say(nepali: place.nepali, romanized: place.name)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            let work = DispatchWorkItem {
                 NepaliSpeaker.say(nepali: place.fact, romanized: place.fact)
             }
+            ttsFallbackWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
         }
     }
 
@@ -833,6 +856,8 @@ private struct MapFactSheet: View {
 private extension Data {
     /// Decode a JSON body into a Decodable value.
     func decoded<T: Decodable>() throws -> T {
-        try JSONDecoder().decode(T.self, from: self)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(T.self, from: self)
     }
 }

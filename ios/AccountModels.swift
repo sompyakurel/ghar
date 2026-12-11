@@ -22,6 +22,7 @@ struct ServerChild: Codable, Identifiable, Equatable {
 struct SessionPayload: Codable {
     let sessionToken: String
     let email: String
+    let unlocked: Bool?
     let children: [ServerChild]
 }
 

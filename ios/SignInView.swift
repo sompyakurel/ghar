@@ -92,7 +92,8 @@ struct SignInView: View {
                 Button("Delete everything", role: .destructive) {
                     Task {
                         if await auth.deleteAccount() {
-                            sync.wipeLocalProgress()
+                            sync.forgetAllHouseHuntArchives()
+                            sync.wipeLocalProgress(preservingHouseHunt: false)
                             activeChildId = ""
                             activeChildName = ""
                             dismiss()

@@ -27,7 +27,9 @@ final class SpeakCompare: ObservableObject {
     private var modelPlayer: AVPlayer?
     private var mePlayer: AVPlayer?
     private var comparePlayer: AVQueuePlayer?
-    private var isCleanedUp = false
+    private var startingRecording = false
+    private let stateLock = NSLock()
+    private var cleanedUpFlag = false
     // Serial queue for audio-session work (same reason as MissionRecorder:
     // setActive can block the main thread).
     private let sessionQueue = DispatchQueue(label: "ghar.speakCompare", qos: .userInitiated)
@@ -37,6 +39,23 @@ final class SpeakCompare: ObservableObject {
     init(wordID: String) {
         fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("speakcheck_\(wordID).m4a")
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: fileURL)
+    }
+
+    private func setCleanedUp(_ value: Bool) {
+        stateLock.lock()
+        cleanedUpFlag = value
+        stateLock.unlock()
+    }
+
+    private func isCleanedUpSafe() -> Bool {
+        stateLock.lock()
+        let v = cleanedUpFlag
+        stateLock.unlock()
+        return v
     }
 
     /// iOS 17+: AVAudioApplication replaces the deprecated
@@ -50,11 +69,18 @@ final class SpeakCompare: ObservableObject {
     }
 
     func startRecording() {
+        guard !isRecording, !startingRecording else { return }
+        startingRecording = true
         stopPlayers()
         errorMessage = nil
-        isCleanedUp = false
+        setCleanedUp(false)
+        let targetURL = fileURL
         sessionQueue.async { [weak self] in
             guard let self else { return }
+            if self.isCleanedUpSafe() {
+                DispatchQueue.main.async { self.startingRecording = false }
+                return
+            }
             let session = AVAudioSession.sharedInstance()
             try? session.setCategory(.playAndRecord, mode: .default, options: .defaultToSpeaker)
             try? session.setActive(true)
@@ -64,41 +90,54 @@ final class SpeakCompare: ObservableObject {
                 AVNumberOfChannelsKey: 1,
                 AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
             ]
-            let recorder = try? AVAudioRecorder(url: self.fileURL, settings: settings)
+            let recorder = try? AVAudioRecorder(url: targetURL, settings: settings)
             recorder?.isMeteringEnabled = true
             recorder?.record()
             let started = recorder?.isRecording ?? false
+            if !started || self.isCleanedUpSafe() {
+                recorder?.stop()
+                try? FileManager.default.removeItem(at: targetURL)
+                try? session.setCategory(.playback, mode: .default)
+                try? session.setActive(true)
+                DispatchQueue.main.async {
+                    self.startingRecording = false
+                    if !started && !self.isCleanedUpSafe() {
+                        self.errorMessage = "Couldn't start the microphone. Try again!"
+                    }
+                }
+                return
+            }
             DispatchQueue.main.async {
-                guard !self.isCleanedUp else {
+                self.startingRecording = false
+                guard !self.isCleanedUpSafe() else {
                     recorder?.stop()
+                    try? FileManager.default.removeItem(at: targetURL)
+                    self.restorePlaybackSession()
                     return
                 }
-                if started {
-                    self.recorder = recorder
-                    self.isRecording = true
-                    self.hasRecording = false
-                    self.elapsed = 0
-                    self.levels = Array(repeating: 0.15, count: 12)
-                    self.startTick()
-                } else {
-                    self.errorMessage = "Couldn't start the microphone. Try again!"
-                }
+                self.recorder = recorder
+                self.isRecording = true
+                self.hasRecording = false
+                self.elapsed = 0
+                self.levels = Array(repeating: 0.15, count: 12)
+                self.startTick()
             }
         }
     }
 
     func stopRecording() {
         guard isRecording else { return }
-        // AVAudioRecorder is safe to stop on the main thread — keep the
-        // recorder (main-actor state) out of the session queue's closure.
         recorder?.stop()
         recorder = nil
         isRecording = false
         tickTimer?.invalidate()
         tickTimer = nil
         hasRecording = FileManager.default.fileExists(atPath: fileURL.path)
+        restorePlaybackSession()
+    }
+
+    private func restorePlaybackSession() {
         sessionQueue.async {
-            // Back to playback so word audio goes through the speaker.
             let session = AVAudioSession.sharedInstance()
             try? session.setCategory(.playback, mode: .default)
             try? session.setActive(true)
@@ -107,6 +146,7 @@ final class SpeakCompare: ObservableObject {
 
     func playModel(url: URL) {
         stopPlayers()
+        restorePlaybackSession()
         modelPlayer = AVPlayer(url: url)
         modelPlayer?.play()
     }
@@ -114,6 +154,7 @@ final class SpeakCompare: ObservableObject {
     func playMe() {
         guard hasRecording else { return }
         stopPlayers()
+        restorePlaybackSession()
         mePlayer = AVPlayer(url: fileURL)
         mePlayer?.play()
     }
@@ -121,6 +162,7 @@ final class SpeakCompare: ObservableObject {
     func playCompare(modelURL: URL) {
         guard hasRecording else { return }
         stopPlayers()
+        restorePlaybackSession()
         let items = [AVPlayerItem(url: modelURL), AVPlayerItem(url: fileURL)]
         comparePlayer = AVQueuePlayer(items: items)
         comparePlayer?.play()
@@ -136,17 +178,22 @@ final class SpeakCompare: ObservableObject {
 
     /// View is going away: stop everything and delete the temp file.
     func cleanup() {
-        isCleanedUp = true
+        setCleanedUp(true)
+        startingRecording = false
         tickTimer?.invalidate()
         tickTimer = nil
         recorder?.stop()
         recorder = nil
+        isRecording = false
+        hasRecording = false
         stopPlayers()
-        try? FileManager.default.removeItem(at: fileURL)
+        let targetURL = fileURL
+        try? FileManager.default.removeItem(at: targetURL)
         sessionQueue.async {
+            try? FileManager.default.removeItem(at: targetURL)
             let session = AVAudioSession.sharedInstance()
             try? session.setCategory(.playback, mode: .default)
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            try? session.setActive(true)
         }
     }
 
@@ -184,8 +231,10 @@ final class SpeakCompare: ObservableObject {
 struct SpeakCheckView: View {
     let word: Word
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var compare: SpeakCompare
     @State private var permissionDenied = false
+    @State private var showingSettingsGate = false
 
     init(word: Word) {
         self.word = word
@@ -216,9 +265,7 @@ struct SpeakCheckView: View {
                             .multilineTextAlignment(.center)
                             .padding(.horizontal)
                         Button("Open Settings") {
-                            if let url = URL(string: UIApplication.openSettingsURLString) {
-                                UIApplication.shared.open(url)
-                            }
+                            showingSettingsGate = true
                         }
                         .font(.subheadline)
                         .buttonStyle(.bordered)
@@ -329,6 +376,19 @@ struct SpeakCheckView: View {
                 }
             }
             .onDisappear { compare.cleanup() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { compare.cleanup() }
+            }
+            .sheet(isPresented: $showingSettingsGate) {
+                ParentalGateView(
+                    message: "Only a grown-up can open iPhone Settings. Press and hold the button below until it fills up.",
+                    footer: "Settings stays behind a grown-up check."
+                ) {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+            }
         }
     }
 

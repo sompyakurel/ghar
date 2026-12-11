@@ -12,11 +12,15 @@ enum GameVoice {
         let base = GharAPI.baseURLString.hasSuffix("/")
             ? String(GharAPI.baseURLString.dropLast())
             : GharAPI.baseURLString
-        let candidates = ["\(base)/audio/games/\(clip).m4a", "\(base)/audio/games/\(clip).mp3"]
+        // Prefer .mp3 (what ships in backend/static/audio/games) and only
+        // fall back to .m4a, so the dev server never 404s on a missing .m4a.
+        let candidates = ["\(base)/audio/games/\(clip).mp3", "\(base)/audio/games/\(clip).m4a"]
         if let url = candidates.compactMap({ URL(string: $0) }).first(where: { !$0.isFileURL || FileManager.default.fileExists(atPath: $0.path) }) {
-            let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.playback, mode: .default)
-            try? session.setActive(true)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let session = AVAudioSession.sharedInstance()
+                try? session.setCategory(.playback, mode: .default)
+                try? session.setActive(true)
+            }
             player?.pause()
             player = AVPlayer(url: url)
             player?.play()

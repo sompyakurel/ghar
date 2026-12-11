@@ -48,7 +48,7 @@ struct ChessSoloView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var music = ChessMusic()
-    @StateObject private var sharePlay = ChessSharePlayManager()
+    @ObservedObject private var sharePlay = ChessSharePlayManager.shared
 
     @State private var position = ChessPosition(fen: ChessPosition.startFEN)
     @State private var selected: ChessSquare?
@@ -214,7 +214,14 @@ struct ChessSoloView: View {
         }
         .onAppear { music.start() }
         .onAppear {
+            sharePlay.isGameVisible = true
             sharePlay.onRemotePosition = { fen, isReset in
+                // Cancel any in-flight AI turn / promotion prompt so nothing
+                // applies a stale or unbroadcast move to the shared board.
+                gameGen += 1
+                aiThinking = false
+                showPromotion = false
+                promoteCandidates = []
                 mode = 0
                 gameStarted = true
                 if isReset {
@@ -223,6 +230,8 @@ struct ChessSoloView: View {
                     position = ChessPosition(fen: fen)
                     selected = nil
                     legalTargets = []
+                    lastMove = nil
+                    resultLine = nil
                     music.sfxMove()
                     checkEnd()
                 }
@@ -345,6 +354,7 @@ struct ChessSoloView: View {
             // music, sounds. Nothing else competes with the board.
             HStack(spacing: 8) {
                 Button("‹ Modes") {
+                    sharePlay.leave()
                     newGame()
                     gameStarted = false
                 }
@@ -379,6 +389,9 @@ struct ChessSoloView: View {
                     if sharePlay.isConnected {
                         sharePlay.leave()
                     } else {
+                        gameGen += 1
+                        aiThinking = false
+                        showPromotion = false
                         mode = 0
                         sharePlay.startSharePlay()
                     }

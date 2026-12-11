@@ -65,6 +65,13 @@ final class AuthService: ObservableObject {
                 return false
             }
             applySession(email: payload.email, children: payload.children)
+            if payload.unlocked == true {
+                PremiumManager.shared.isUnlocked = true
+            }
+            // Pull full /me state immediately so server-side Premium unlocks
+            // (Stripe web purchases & App Store Review demo account) take effect
+            // right away without requiring an app restart.
+            _ = await refreshMe()
             return true
         } catch {
             errorMessage = (error as? AuthError)?.message ?? AuthError.network.message
@@ -133,8 +140,26 @@ final class AuthService: ObservableObject {
         } catch {
             if let authError = error as? AuthError, case .unauthorized = authError {
                 clearLocalSession()
+                await resetPremiumToDeviceEntitlement()
             }
             return false
+        }
+    }
+
+    /// StoreKit just told us the Apple purchase was refunded/revoked.
+    /// The Apple rail is off NOW, even if Apple's server notification
+    /// has not reached our backend yet, so do not trust /me's effective
+    /// unlock here — Premium survives only if Stripe was paid separately.
+    func refreshPremiumAfterAppleRevocation() async {
+        do {
+            let data = try await request(path: "/accounts/me", method: "GET",
+                                         jsonBody: nil, authorized: true)
+            let me = try decode(ParentMe.self, from: data)
+            PremiumManager.shared.isUnlocked = me.unlockedStripe
+        } catch {
+            // Apple is known revoked and Stripe cannot be proven right
+            // now. Lock until a later /me can restore a Stripe purchase.
+            PremiumManager.shared.isUnlocked = false
         }
     }
 
@@ -151,6 +176,7 @@ final class AuthService: ObservableObject {
             )
         }
         clearLocalSession()
+        await resetPremiumToDeviceEntitlement()
     }
 
     /// Delete the whole parent account server-side (DELETE /accounts/me):
@@ -172,6 +198,7 @@ final class AuthService: ObservableObject {
                 authorized: true
             )
             clearLocalSession()
+            await resetPremiumToDeviceEntitlement()
             return true
         } catch {
             errorMessage = (error as? AuthError)?.message ?? AuthError.network.message
@@ -241,6 +268,13 @@ final class AuthService: ObservableObject {
                 }
             }
         }
+    }
+
+    private func resetPremiumToDeviceEntitlement() async {
+        #if DEBUG
+        if PremiumManager.isTestFlight { return }
+        #endif
+        PremiumManager.shared.isUnlocked = await PremiumManager.shared.hasAppleEntitlement()
     }
 
     private func clearLocalSession() {

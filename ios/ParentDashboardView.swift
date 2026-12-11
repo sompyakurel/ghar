@@ -48,6 +48,7 @@ struct ParentDashboardView: View {
     // but the app never showed the toggle — only the website did.
     // On by default, like game notifications.
     @State private var weeklyEmailOn = false
+    @State private var syncingDigestFromServer = false
     /// Whether the parent explicitly set the weekly-email toggle.
     /// Default-ON only applies while this is false; an explicit off
     /// is always respected. Mirrors PushManager's gameExplicit.
@@ -100,6 +101,7 @@ struct ParentDashboardView: View {
         "rangoli": ("🎨", "रंगोली", "Rangoli"),
         "mala": ("🌸", "माला", "Garland"),
         "buddy": ("🦜", "सुगा", "Suga (Parrot)"),
+        "suga": ("🦜", "सुगा", "Suga (Parrot)"),
         "changa": ("🪁", "चङ्गा", "Kite"),
         "himal": ("🏔️", "हिमाल", "Himalayas"),
         "ghanta": ("🔔", "घण्टा", "Temple bell"),
@@ -133,6 +135,7 @@ struct ParentDashboardView: View {
     private static let gameLabels: [String: String] = [
         "balloon": "Balloon Pop", "baghchal": "Bagh-Chal", "chess": "Chess",
         "memory": "Memory Match", "scramble": "Word Scramble", "fetch": "Fetch",
+        "places": "Places Quiz", "househunt": "House Hunt", "suga_talk": "Talk to Suga",
     ]
 
     private static let diffLabels: [String: String] = [
@@ -208,6 +211,18 @@ struct ParentDashboardView: View {
                 await defaultWeeklyEmailIfNeeded()
             }
             .sheet(isPresented: $showingSignIn) { SignInView() }
+            .onChange(of: auth.isSignedIn) { _, signedIn in
+                if signedIn {
+                    Task {
+                        await load()
+                        await PushManager.shared.defaultGameNotificationsIfAllowed()
+                        await PushManager.shared.defaultStreakRemindersIfAllowed()
+                        await defaultWeeklyEmailIfNeeded()
+                    }
+                } else {
+                    overview = nil
+                }
+            }
             .alert("Delete this learner?", isPresented: .init(
                 get: { childToDelete != nil },
                 set: { if !$0 { childToDelete = nil } }
@@ -239,8 +254,13 @@ struct ParentDashboardView: View {
             decoder.keyDecodingStrategy = .convertFromSnakeCase
             let decoded = try decoder.decode(OverviewResponse.self, from: data)
             overview = decoded
-            // Weekly email toggle follows the server value.
+            // Weekly email toggle follows the server value without tripping
+            // the user-change handler (which would falsely set digestExplicit).
+            syncingDigestFromServer = true
             weeklyEmailOn = decoded.digestOptIn ?? false
+            // onChange runs after this update, not during it — clear the
+            // guard next runloop turn or it protects nothing.
+            DispatchQueue.main.async { syncingDigestFromServer = false }
         } catch {
             // A decode failure names the field (e.g. "writing.tracexp"),
             // so a shape mismatch can be fixed instead of guessed at.
@@ -253,10 +273,13 @@ struct ParentDashboardView: View {
         do {
             _ = try await AuthService.shared.authorizedData(
                 path: "/accounts/children/\(child.id)", method: "DELETE", jsonBody: nil)
+            SyncEngine.shared.forgetHouseHunt(childId: child.id)
             if activeChildId == child.id {
+                SyncEngine.shared.wipeLocalProgress(preservingHouseHunt: false)
                 activeChildId = ""
                 activeChildName = ""
             }
+            await auth.refreshMe()
             await load()
         } catch {
             errorMessage = (error as? AuthError)?.message ?? error.localizedDescription
@@ -268,6 +291,12 @@ struct ParentDashboardView: View {
     private func dashboardList(_ overview: OverviewResponse) -> some View {
         ScrollView {
             VStack(spacing: 16) {
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.subheadline)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 if let email = overview.email {
                     Text("Signed in as \(email)")
                         .font(.subheadline)
@@ -376,6 +405,7 @@ struct ParentDashboardView: View {
             }
         }
         .onChange(of: weeklyEmailOn) { _, newValue in
+            guard !syncingDigestFromServer else { return }
             Task {
                 // The parent explicitly set it (on or off) — record
                 // that so the default-on never overrides their choice.

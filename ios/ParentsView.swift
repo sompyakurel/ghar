@@ -21,29 +21,26 @@ struct ParentsView: View {
     @State private var pendingGateTarget: GateTarget?
     @State private var showingSignIn = false
     @State private var showingDashboard = false
+    @State private var showingPaywall = false
 
-    private var totalXP: Int {
-        UserDefaults.standard.integer(forKey: "ghar.xp.total")
-    }
+    @AppStorage("ghar.xp.total") private var totalXP = 0
+    @AppStorage("ghar.missions.completed") private var missionsCompletedData = Data()
+    @AppStorage("ghar.missions.verified") private var missionsVerifiedData = Data()
+    @AppStorage("ghar.quiz.correctTotal") private var quizCorrect = 0
+    @AppStorage("ghar.quiz.streakBest") private var quizBestStreak = 0
+    @AppStorage("ghar.streak.count") private var rawStreakCount = 0
+    @AppStorage("ghar.streak.lastDay") private var rawStreakLastDay = ""
 
     private var missionsDone: Int {
-        let completedData = UserDefaults.standard.data(forKey: "ghar.missions.completed") ?? Data()
-        let verifiedData = UserDefaults.standard.data(forKey: "ghar.missions.verified") ?? Data()
-        let completed = (try? JSONDecoder().decode(Set<String>.self, from: completedData)) ?? []
-        let verified = (try? JSONDecoder().decode(Set<String>.self, from: verifiedData)) ?? []
+        let completed = (try? JSONDecoder().decode(Set<String>.self, from: missionsCompletedData)) ?? []
+        let verified = (try? JSONDecoder().decode(Set<String>.self, from: missionsVerifiedData)) ?? []
         return completed.union(verified).count
     }
 
-    private var quizCorrect: Int {
-        UserDefaults.standard.integer(forKey: "ghar.quiz.correctTotal")
-    }
-
-    private var quizBestStreak: Int {
-        UserDefaults.standard.integer(forKey: "ghar.quiz.streakBest")
-    }
-
     private var dayStreak: Int {
-        Streak.activeCount
+        _ = rawStreakCount
+        _ = rawStreakLastDay
+        return Streak.activeCount
     }
 
     var body: some View {
@@ -109,6 +106,26 @@ struct ParentsView: View {
                             .foregroundStyle(isUnlockedFlag ? .green : .secondary)
                             .bold(isUnlockedFlag)
                     }
+                    if !isUnlockedFlag {
+                        // Same paywall as every locked feature: it carries
+                        // the parental gate, StoreKit purchase, restore,
+                        // and Gift Ghar. A parent who came here to unlock
+                        // should never have to go hunting for a locked
+                        // lesson first.
+                        Button {
+                            showingPaywall = true
+                        } label: {
+                            HStack {
+                                Text(premium.product.map { "Unlock Premium for \($0.displayPrice)" }
+                                     ?? "Unlock Premium")
+                                    .bold()
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
                     Text("One-time purchase, handled securely by Apple. No subscription.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -148,6 +165,14 @@ struct ParentsView: View {
             .sheet(isPresented: $showingDashboard) {
                 if let pack {
                     ParentDashboardView(pack: pack)
+                }
+            }
+            .sheet(isPresented: $showingPaywall) {
+                PaywallView()
+            }
+            .task {
+                if !isUnlockedFlag && premium.product == nil {
+                    await premium.loadProduct()
                 }
             }
         }

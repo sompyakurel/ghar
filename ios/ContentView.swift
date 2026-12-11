@@ -589,7 +589,10 @@ enum Streak {
         UserDefaults.standard.set(today, forKey: lastDayKey)
         checkMilestones(newCount)
         WidgetSharedStore.syncFromApp()
-        Task { await SyncEngine.shared.syncNow() }
+        Task {
+            await SyncEngine.shared.syncNow()
+            await LeaderboardSync.shared.syncNow()
+        }
     }
 
     /// 7-day streak → Flame Diyo. 15-day → Streak Crown. Granted once.
@@ -931,6 +934,7 @@ struct ContentView: View {
     // one — first name or nickname — instead of leaving the kid playing
     // local-only with no sync and no prompt.
     @ObservedObject private var auth = AuthService.shared
+    @ObservedObject private var sharePlayRouter = SharePlayRouter.shared
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("ghar.account.childId") private var activeChildId = ""
     @State private var pendingDuelTurns: [FriendGame] = []
@@ -1379,10 +1383,13 @@ struct ContentView: View {
         }
         do {
             let all = try await FriendGamesAPI.games(childId: activeChildId)
+            let unlocked = PremiumManager.shared.isUnlocked
             let waiting = all.filter { game in
                 guard game.status == "active" else { return false }
+                guard let gid = game.gameID,
+                      FriendGamesAPI.canPlay(gid, isUnlocked: unlocked) else { return false }
                 if game.kind == .board { return game.myTurn == true }
-                return game.opponentPlayed == true && game.iPlayed != true
+                return game.iPlayed != true
             }.sorted { ($0.updatedAt ?? 0) > ($1.updatedAt ?? 0) }
             pendingDuelTurns = waiting
         } catch {
@@ -1991,6 +1998,16 @@ struct ContentView: View {
                 }
                 .sheet(isPresented: $showingCelebratoryPaywall) {
                     PaywallView()
+                }
+                // Incoming FaceTime SharePlay: the app-level router
+                // accepted the session, so land directly in that game.
+                .fullScreenCover(item: $sharePlayRouter.route) { route in
+                    switch route {
+                    case .chess:
+                        ChessSoloView(pack: pack)
+                    case .baghChal:
+                        BaghChalView()
+                    }
                 }
                 // Dog & Golden Ball celebrations: check whenever completed OR
                 // verified missions change (unioning both sets so verified &
@@ -3877,6 +3894,9 @@ struct MissionDetailView: View {
             .padding()
         }
         .navigationTitle(mission.titleEn)
+        // A teen hold in flight must die with the screen, or the mission
+        // could complete (+XP, streak) after the child has already left.
+        .onDisappear { cancelTeenHold() }
         .navigationBarTitleDisplayMode(.inline)
         // Confetti layer: floats on top, ignores taps, and removes itself
         // after ~1.2s — the timer lives exactly as long as the confetti.
@@ -6945,8 +6965,23 @@ struct QuizFeedView: View {
     }
 
     var body: some View {
-        if !isUnlocked && freeUsed >= 5 {
+        if blitzMode && blitzDone {
+            VStack(spacing: 16) {
+                Text("\u{1F389}").font(.system(size: 64))
+                Text("Quiz Blitz complete!")
+                    .font(.title2).bold()
+                Text("5 questions down. See you tomorrow.")
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("Done") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+            }
+            .padding()
+        } else if !isUnlocked && freeUsed >= 5 {
             // Free tier lock: 5 questions total, then the paywall.
+            // (Checked AFTER the blitz-complete card so a free player's 5th
+            // Blitz answer shows "Quiz Blitz complete!", not the lock.)
             VStack(spacing: 16) {
                 Text("\u{1F512}").font(.system(size: 56))
                 Text("You've used your 5 free questions!")
@@ -6961,19 +6996,6 @@ struct QuizFeedView: View {
             }
             .padding()
             .sheet(isPresented: $showingPaywall) { PaywallView() }
-        } else if blitzMode && blitzDone {
-            VStack(spacing: 16) {
-                Text("\u{1F389}").font(.system(size: 64))
-                Text("Quiz Blitz complete!")
-                    .font(.title2).bold()
-                Text("5 questions down. See you tomorrow.")
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                Button("Done") { dismiss() }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-            }
-            .padding()
         } else if cards.isEmpty {
             // First frame, cards not dealt yet: a neutral loading
             // beat. Without this gate the pager opens on its only
@@ -7132,9 +7154,11 @@ struct QuizFeedCard: View {
     @State private var wrongIDs: Set<String> = []
 
     var body: some View {
-        VStack(spacing: 18) {
-            Spacer()
-            Text("What did you hear?")
+        GeometryReader { geo in
+        let compact = geo.size.height < 700
+        VStack(spacing: compact ? 9 : 18) {
+            if !compact { Spacer() }
+            Text("What did you hear?") 
                 .font(.title2).bold()
             Button(action: { onPlay(data.word) }) {
                 Label("Hear the word", systemImage: "speaker.wave.2.fill")
@@ -7152,7 +7176,7 @@ struct QuizFeedCard: View {
                     if let hex = option.colorHex {
                         RoundedRectangle(cornerRadius: 14)
                             .fill(Color(hex: hex))
-                            .frame(height: 76)
+                            .frame(height: compact ? 52 : 76)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 14)
                                     .strokeBorder(swatchBorder(for: option), lineWidth: 4)
@@ -7171,7 +7195,7 @@ struct QuizFeedCard: View {
                                         Color.clear
                                     }
                                 }
-                                .frame(width: 56, height: 56)
+                                .frame(width: compact ? 40 : 56, height: compact ? 40 : 56)
                                 .clipShape(RoundedRectangle(cornerRadius: 10))
                             }
                             Text(option.english)
@@ -7190,17 +7214,18 @@ struct QuizFeedCard: View {
             if solved {
                 VStack(spacing: 2) {
                     Text("Swipe")
-                        .font(.title2)
+                        .font(compact ? .headline : .title2)
                         .bold()
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 44))
+                        .font(.system(size: compact ? 24 : 44))
                 }
                 .foregroundStyle(.secondary)
             }
-            Spacer()
+            if !compact { Spacer() }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding()
+        .padding(.horizontal)
+        .frame(width: geo.size.width, height: geo.size.height)
+        }
     }
 
     private func answer(_ option: Word) {
@@ -7404,13 +7429,16 @@ struct LyricsQuizCard: View {
     @State private var wrongIDs: Set<String> = []
 
     var body: some View {
-        VStack(spacing: 18) {
-            Spacer()
+        GeometryReader { geo in
+        let compact = geo.size.height < 700
+        VStack(spacing: compact ? 9 : 18) {
+            if !compact { Spacer() }
             Text("What does this title mean?")
                 .font(.title2).bold()
                 .multilineTextAlignment(.center)
             Text(data.word.devanagari)
-                .font(.system(size: 44)).bold()
+                .font(.system(size: compact ? 32 : 44)).bold()
+                .minimumScaleFactor(0.7)
                 .multilineTextAlignment(.center)
             Text(data.word.romanized)
                 .font(.title3)
@@ -7445,16 +7473,17 @@ struct LyricsQuizCard: View {
             if solved {
                 VStack(spacing: 2) {
                     Text("Swipe")
-                        .font(.title2).bold()
+                        .font(compact ? .headline : .title2).bold()
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 44))
+                        .font(.system(size: compact ? 24 : 44))
                 }
                 .foregroundStyle(.secondary)
             }
-            Spacer()
+            if !compact { Spacer() }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding()
+        .padding(.horizontal)
+        .frame(width: geo.size.width, height: geo.size.height)
+        }
     }
 
     private func answer(_ option: Word) {
@@ -8118,9 +8147,11 @@ struct PictureQuizFeedCard: View {
     @State private var wrongIDs: Set<String> = []
 
     var body: some View {
-        VStack(spacing: 12) {
-            Spacer()
-            Text("What is this?")
+        GeometryReader { geo in
+        let compact = geo.size.height < 700
+        VStack(spacing: compact ? 7 : 12) {
+            if !compact { Spacer() }
+            Text("What is this?") 
                 .font(.title2)
                 .bold()
             // Visible stakes (Som's ask 2026-10-19): the kid SEES the
@@ -8139,13 +8170,13 @@ struct PictureQuizFeedCard: View {
                         ProgressView()
                     }
                 }
-                .frame(height: 200)
+                .frame(height: compact ? 118 : 200)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .shadow(radius: 4)
             } else if let hex = data.word.colorHex {
                 RoundedRectangle(cornerRadius: 16)
                     .fill(Color(hex: hex))
-                    .frame(height: 200)
+                    .frame(height: compact ? 118 : 200)
                     .overlay(
                         RoundedRectangle(cornerRadius: 16)
                             .stroke(Color.primary.opacity(0.12), lineWidth: 1)
@@ -8171,7 +8202,7 @@ struct PictureQuizFeedCard: View {
                             .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(10)
+                    .padding(compact ? 6 : 10)
                     .background(background(for: option))
                     .foregroundStyle(.primary)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -8181,17 +8212,18 @@ struct PictureQuizFeedCard: View {
             if solved {
                 VStack(spacing: 2) {
                     Text("Swipe")
-                        .font(.title2)
+                        .font(compact ? .headline : .title2)
                         .bold()
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 44))
+                        .font(.system(size: compact ? 24 : 44))
                 }
                 .foregroundStyle(.secondary)
             }
-            Spacer()
+            if !compact { Spacer() }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding()
+        .padding(.horizontal)
+        .frame(width: geo.size.width, height: geo.size.height)
+        }
     }
 
     private func answer(_ option: Word) {
@@ -10329,15 +10361,13 @@ struct MyGharView: View {
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("Done") {
-                            mimicRecorder?.stop()
-                            mimicRecorder = nil
-                            mimicRecording = false
-                            mimicEngine?.stop()
+                            endMimicSession()
                             mimickingBuddy = false
                         }
                     }
                 }
             }
+            .onDisappear { endMimicSession() }
         }
         .sheet(isPresented: $talkingToSuga) {
             TalkToSugaView(
@@ -10390,6 +10420,13 @@ struct MyGharView: View {
             }
         }
         .onAppear { startMyGharTourIfNeeded() }
+        // Keep the bones baseline in step with XP the child SPENDS here, so XP
+        // earned afterwards (elsewhere) still earns bones on return.
+        .onChange(of: totalXP) { old, new in
+            if new < old && bonesInit {
+                bonesSyncedXP = max(0, bonesSyncedXP - (old - new))
+            }
+        }
         .onChange(of: myTourStep) { _, step in
             guard let step else { return }
             withAnimation { proxy.scrollTo(step.anchorID, anchor: .top) }
@@ -10561,6 +10598,26 @@ struct MyGharView: View {
     /// pitched-up like a parrot. Deducts XP and opens the sheet.
     private func startMimic() {
         guard ownedIDs.contains("buddy"), totalXP >= 20 else { return }
+        // Check the microphone BEFORE charging 20 XP.
+        switch AVAudioApplication.shared.recordPermission {
+        case .denied:
+            lastWin = "Turn on the microphone in Settings (grown-ups only) to use Mimic."
+            return
+        case .undetermined:
+            AVAudioApplication.requestRecordPermission { granted in
+                DispatchQueue.main.async {
+                    if granted { self.beginMimicSession() }
+                    else { self.lastWin = "Microphone is off — no XP was spent." }
+                }
+            }
+            return
+        default:
+            beginMimicSession()
+        }
+    }
+
+    private func beginMimicSession() {
+        guard ownedIDs.contains("buddy"), totalXP >= 20 else { return }
         totalXP -= 20
         // Record the spend at purchase time (Gemini audit #4) — the
         // server must see it, or the next sync restores the 20 XP.
@@ -10573,13 +10630,34 @@ struct MyGharView: View {
         mimickingBuddy = true
     }
 
+    /// Stop recording, restore the shared playback session, delete the clip.
+    private func endMimicSession() {
+        mimicRecorder?.stop()
+        mimicRecorder = nil
+        mimicRecording = false
+        mimicEngine?.stop()
+        if let url = mimicURL { try? FileManager.default.removeItem(at: url) }
+        mimicURL = nil
+        mimicQueue.async {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default)
+            try? session.setActive(true)
+        }
+    }
+
     /// Start/stop the mimic recording. Uses a temp file in caches.
     private func toggleMimicRecord() {
         if mimicRecording {
             mimicRecorder?.stop()
             mimicRecorder = nil
             mimicRecording = false
+            mimicQueue.async {
+                let session = AVAudioSession.sharedInstance()
+                try? session.setCategory(.playback, mode: .default)
+                try? session.setActive(true)
+            }
         } else {
+            if let old = mimicURL { try? FileManager.default.removeItem(at: old) }
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("suga-mimic-\(UUID().uuidString).m4a")
             let settings: [String: Any] = [

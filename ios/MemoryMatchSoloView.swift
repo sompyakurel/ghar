@@ -77,10 +77,11 @@ struct MemoryMatchSoloView: View {
     @State private var xpPaid = 0
     @State private var isNewBest = false
     @State private var dealGen = 0
+    @State private var finishedAt: Date?
 
     private var elapsed: TimeInterval {
         guard let startedAt else { return 0 }
-        return Date().timeIntervalSince(startedAt)
+        return (finishedAt ?? Date()).timeIntervalSince(startedAt)
     }
 
     /// The website's duel score, kept for the results screen so a
@@ -174,7 +175,7 @@ struct MemoryMatchSoloView: View {
                             .buttonStyle(.borderedProminent)
                             .tint(diff == .easy ? .green : diff == .med ? .orange : .red)
                         }
-                        if bestMed > 0 || bestEasy > 0 || bestHard > 0 {
+                        if bestMed > 0 || bestEasy > 0 || bestHard > 0 || legacyBestMoves > 0 {
                             Text(bestLine)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -208,7 +209,7 @@ struct MemoryMatchSoloView: View {
                         HStack(spacing: 12) {
                             Button("🔄 Play again") { deal() }
                                 .buttonStyle(.borderedProminent)
-                            Button("Change difficulty") { cards = [] }
+                            Button("Change difficulty") { cards = []; moves = 0; pairs = 0; finished = false }
                                 .buttonStyle(.bordered)
                             Button("Done") { dismiss() }
                                 .buttonStyle(.bordered)
@@ -216,13 +217,14 @@ struct MemoryMatchSoloView: View {
                     }
                     .padding()
                 } else {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
-                        ForEach(cards) { card in
-                            SoloMemoryCardView(card: card) { flip(card) }
+                    ScrollView {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
+                            ForEach(cards) { card in
+                                SoloMemoryCardView(card: card) { flip(card) }
+                            }
                         }
+                        .padding(.horizontal)
                     }
-                    .padding(.horizontal)
-                    Spacer()
                 }
             }
             .navigationTitle("Memory Match")
@@ -276,6 +278,7 @@ struct MemoryMatchSoloView: View {
         moves = 0
         pairs = 0
         startedAt = Date()
+        finishedAt = nil
         finished = false
         xpPaid = 0
         isNewBest = false
@@ -321,6 +324,7 @@ struct MemoryMatchSoloView: View {
     }
 
     private func finish() {
+        finishedAt = Date()
         finished = true
         // Sharp = pairs + 3 moves or fewer (website rule). Best =
         // fewest moves, kept PER difficulty.

@@ -291,10 +291,10 @@ final class SyncEngine: ObservableObject {
     /// reconstructed from the owned upgrade set; renames and mimics
     /// are counted from their counters (Gemini audit #4).
     private var reconstructedSpent: Int {
-        let owned = localStringSet("ghar.shop.owned")
+        let owned = localStringSet("ghar.shop.owned").union(localStringSet("ghar.shop.stored"))
         let order = (try? JSONDecoder().decode([String].self,
             from: defaults.data(forKey: "ghar.shop.order") ?? Data())) ?? []
-        let ordered = order.filter { owned.contains($0) }
+        let ordered = order.filter { Self.shopPrices[$0] != nil && owned.contains($0) }
         let paidOrdered = ordered.dropFirst(Self.freeDecorationCount)
         let shopSpent = paidOrdered.map { Self.shopPrices[$0] ?? 0 }.reduce(0, +)
         let fed = defaults.integer(forKey: "ghar.buddy.fed")
@@ -543,6 +543,9 @@ final class SyncEngine: ObservableObject {
             }
             defaults.set(childId, forKey: "ghar.account.childId")
             defaults.set(name, forKey: "ghar.account.childName")
+            if current != childId {
+                restoreHouseHuntIfNeeded(childId: childId)
+            }
             await performMergeOnSignIn(childId: childId)
         }
     }
@@ -563,19 +566,91 @@ final class SyncEngine: ObservableObject {
         "ghar.welcome.played",
         "ghar.myghar.toured",
         "ghar.lessonTour.done",
+        "ghar.digestExplicit",
+        "ghar.sync.pendingSpends",
         "ghar.househunt.parentApproved",
         "ghar.househunt.freeScansDate",
         "ghar.househunt.freeScansUsed",
     ]
 
-    func wipeLocalProgress() {
+    // House Hunt progress is local-only, but it belongs to a CHILD,
+    // not to the device. The active keys are archived under the
+    // outgoing child's id before a wipe and restored when that child
+    // comes back — a sibling (or another parent after sign-out) must
+    // never inherit the trophy/Wordbook, and pack-specific found sets
+    // must not be lost either. Parent approval and the daily free-scan
+    // allowance stay device-level above.
+    private static let houseHuntArchivePrefix = "ghar.househunt.archive."
+
+    private static func isActiveHouseHuntKey(_ key: String) -> Bool {
+        key == "ghar.househunt.found"
+            || key.hasPrefix("ghar.househunt.found.")
+            || key == "ghar.househunt.discovered"
+            || key == "ghar.househunt.completedCount"
+            || key == "ghar.househunt.trophyUnlocked"
+            || key == "ghar.househunt.randomTargets"
+    }
+
+    private var activeHouseHuntKeys: [String] {
+        defaults.dictionaryRepresentation().keys
+            .filter { Self.isActiveHouseHuntKey($0) }
+            .sorted()
+    }
+
+    private func archiveHouseHunt(childId: String) {
+        guard !childId.isEmpty else { return }
+        let values = Dictionary(uniqueKeysWithValues: activeHouseHuntKeys.compactMap { key in
+            defaults.object(forKey: key).map { (key, $0) }
+        })
+        let archiveKey = Self.houseHuntArchivePrefix + childId
+        if values.isEmpty {
+            defaults.removeObject(forKey: archiveKey)
+        } else {
+            defaults.set(values, forKey: archiveKey)
+        }
+    }
+
+    private func restoreHouseHuntIfNeeded(childId: String) {
+        // Local-only progress present before a first sign-in is adopted
+        // by the incoming learner, exactly like the rest of the merge.
+        // Only an empty active slot takes that child's archive.
+        guard activeHouseHuntKeys.isEmpty,
+              let values = defaults.dictionary(forKey: Self.houseHuntArchivePrefix + childId)
+        else { return }
+        for (key, value) in values where Self.isActiveHouseHuntKey(key) {
+            defaults.set(value, forKey: key)
+        }
+    }
+
+    func forgetHouseHunt(childId: String) {
+        guard !childId.isEmpty else { return }
+        defaults.removeObject(forKey: Self.houseHuntArchivePrefix + childId)
+    }
+
+    func forgetAllHouseHuntArchives() {
+        for key in defaults.dictionaryRepresentation().keys
+        where key.hasPrefix(Self.houseHuntArchivePrefix) {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    func wipeLocalProgress(preservingHouseHunt: Bool = true) {
+        let current = defaults.string(forKey: "ghar.account.childId") ?? ""
+        if preservingHouseHunt {
+            archiveHouseHunt(childId: current)
+        } else {
+            forgetHouseHunt(childId: current)
+        }
         for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("ghar.") {
-            if !Self.preservedDeviceKeys.contains(key) && !key.hasPrefix("ghar.push.") {
+            if !Self.preservedDeviceKeys.contains(key)
+                && !key.hasPrefix("ghar.push.")
+                && !key.hasPrefix(Self.houseHuntArchivePrefix) {
                 defaults.removeObject(forKey: key)
             }
         }
         DispatchQueue.main.async {
             DeckProgress.resetSessionState()
+            WidgetSharedStore.syncFromApp()
         }
     }
 
@@ -647,8 +722,19 @@ final class SyncEngine: ObservableObject {
         let serverShaky = await pShaky
 
         // --- Merge: XP (the heart of it) ---
+        let localSpent = reconstructedSpent
+        let serverSpent = serverProgress.xpSpent ?? 0
         let mergedLifetime = max(localLifetime, serverProgress.xp ?? 0)
-        let mergedSpendable = max(localSpendable, serverProgress.spendable)
+        // Reconcile cross-device spends: if another device/web spent more XP
+        // than local has reconstructed, deduct the server's spent amount from
+        // mergedLifetime instead of taking max(localSpendable, serverSpendable)
+        // (which inflated lifetime XP on the next sync).
+        let mergedSpendable: Int
+        if serverSpent > localSpent {
+            mergedSpendable = max(0, mergedLifetime - serverSpent)
+        } else {
+            mergedSpendable = max(localSpendable, serverProgress.spendable)
+        }
         let mergedQuiz = max(localQuizFreeUsed, serverProgress.quizFreeUsed ?? 0)
         // The server's spent, after the lifetime push lands, must be
         // lifetime - spendable. It is raised with a /spend call below.
@@ -670,30 +756,26 @@ final class SyncEngine: ObservableObject {
         // the app (audit R5). Normalise the server side to the app
         // side here, so a website-bought Suga shows in the app room
         // and is not re-buyable; the push-back below maps it back.
+        let localStored = localStringSet("ghar.shop.stored")
         var mergedShop = Set(serverShop.map { $0 == "suga" ? "buddy" : $0 })
         mergedShop.formUnion(localStringSet("ghar.shop.owned"))
+        mergedShop.formUnion(localStored)
         // Mystery-box treasures from the web's /mystery land in the owned
         // set too, so a treasure earned in a web Mystery Box shows in
         // the app room (Gemini audit follow-up — the app never pulled
         // /mystery before). The ids are the same on both sides.
         mergedShop.formUnion(serverMystery)
         // Backfill the acquisition order from the server's /shop
-        // order (Gemini audit #8): items that arrived from the
-        // website (or were bought before order tracking existed)
-        // join the order in server order, so the free-3 math in
-        // reconstructedSpent matches the website's purchase-order
-        // math. The app id "buddy" is the server's "suga".
-        // Mystery treasures are prizes, not purchases — they must not
-        // join the order, or they'd consume a first-3-free slot.
-        var shopOrder = (try? JSONDecoder().decode([String].self,
-            from: defaults.data(forKey: "ghar.shop.order") ?? Data())) ?? []
+        // order (Gemini audit #8): ONLY real shop catalog items join
+        // `shopOrder` — non-shop prizes (dog, quiz50, etc.) and mystery
+        // treasures must never consume a first-3-free slot.
+        var shopOrder = ((try? JSONDecoder().decode([String].self,
+            from: defaults.data(forKey: "ghar.shop.order") ?? Data())) ?? [])
+            .filter { Self.shopPrices[$0] != nil }
         for serverId in serverShop {
             let appId = serverId == "suga" ? "buddy" : serverId
-            guard !Self.mysteryTreasureIds.contains(appId) else { continue }
+            guard Self.shopPrices[appId] != nil else { continue }
             if !shopOrder.contains(appId) { shopOrder.append(appId) }
-        }
-        if let orderData = try? JSONEncoder().encode(shopOrder) {
-            defaults.set(orderData, forKey: "ghar.shop.order")
         }
 
         // --- Merge: streak (merge count/lastDay, dailyDone, and dailyQuiz independently) ---
@@ -826,16 +908,9 @@ final class SyncEngine: ObservableObject {
         var mergedRewards = Set(serverRewards)
         mergedRewards.formUnion(localStringSet("ghar.decks.rewarded"))
 
-        // --- Merge: solo-game daily caps (audit #7) — seed locally here
-        // with zero await points; push back up in the push phase below so
-        // the read-merge-write block stays atomic on @MainActor.
+        // --- Merge: solo-game daily caps (audit #7) — applied below after the
+        // active-child race guard so we never write stale child data.
         let hasServerGames = serverGames?.daily != nil
-        if let daily = serverGames?.daily {
-            for (game, row) in daily {
-                SoloGameRewards.seedFromServer(game: game, day: row.day ?? "",
-                    paid: row.paid ?? 0, xpToday: row.xpToday ?? 0)
-            }
-        }
 
         // --- Merge: quiz stats (Gemini audit #3) — best streak +
         // total correct, max-merged both ways. The local counters
@@ -916,15 +991,35 @@ final class SyncEngine: ObservableObject {
         // Defense in depth: verify the active child hasn't changed while
         // pulling from the server before mutating local UserDefaults.
         guard defaults.string(forKey: "ghar.account.childId") == childId else { return }
-        if mergedSpendable > localSpendable { localSpendable = mergedSpendable }
+        if mergedSpendable != localSpendable { localSpendable = mergedSpendable }
         if mergedQuiz > localQuizFreeUsed { localQuizFreeUsed = mergedQuiz }
+        if let orderData = try? JSONEncoder().encode(shopOrder) {
+            defaults.set(orderData, forKey: "ghar.shop.order")
+        }
+        if let daily = serverGames?.daily {
+            for (game, row) in daily {
+                SoloGameRewards.seedFromServer(game: game, day: row.day ?? "",
+                    paid: row.paid ?? 0, xpToday: row.xpToday ?? 0)
+            }
+        }
+        // Mark milestone celebrations already shown BEFORE writing synced
+        // missions so switching back to a child who already unlocked Bhunte
+        // or the golden soccer ball doesn't re-fire colliding sheets.
+        if mergedShop.contains("dog") {
+            defaults.set(true, forKey: "ghar.dog.celebrated")
+        }
+        if mergedShop.contains("goldsoccerball") {
+            defaults.set(true, forKey: "ghar.ball.celebrated")
+        }
         saveStringSet(mergedHeard, key: "ghar.heard.words")
         saveStringSet(Set(mergedMissions.filter { $0.value == "verified" }.keys), key: "ghar.missions.verified")
         // `ghar.missions.completed` holds ALL finished missions (both "done"
         // and "verified", including teen missions) — every mission counter,
         // Bhunte dog unlock, and teen reward reads this set.
         saveStringSet(Set(mergedMissions.keys), key: "ghar.missions.completed")
-        saveStringSet(mergedShop, key: "ghar.shop.owned")
+        // Keep items the child intentionally "Put away" in storage instead of
+        // pulling them right back out onto the room on every sync.
+        saveStringSet(mergedShop.subtracting(localStored), key: "ghar.shop.owned")
         defaults.set(mergedStreak.count, forKey: "ghar.streak.count")
         defaults.set(mergedStreak.lastDay, forKey: "ghar.streak.lastDay")
         defaults.set(mergedStreak.dailyDone, forKey: "ghar.daily.done")
@@ -938,7 +1033,9 @@ final class SyncEngine: ObservableObject {
         if serverShaky != nil {
             QuizMissed.applyMerged(mergedShaky)
         }
-        saveCSVSet(mergedTraced, key: "ghar.writing.traced")
+        // Keep `done` letters in `ghar.writing.traced` locally so tracing an
+        // already-mastered letter can't farm infinite +2 XP after every sync.
+        saveCSVSet(mergedTraced.union(mergedDone), key: "ghar.writing.traced")
         saveCSVSet(mergedDone, key: "ghar.writing.done")
         saveStringSet(mergedGiftBoxes, key: "ghar.giftbox.opened")
         saveStringSet(mergedTaught, key: "ghar.buddy.taught")
@@ -1010,12 +1107,10 @@ final class SyncEngine: ObservableObject {
         }
 
         for itemId in mergedShop {
-            // Mystery-box treasures are not shop purchases — they live
-            // in /mystery, not /shop (Gemini audit follow-up). Pushing
-            // them to /shop put them under "Shop items owned" on the
-            // web dashboard instead of "Mystery treasures earned".
-            // The /mystery push below carries them.
-            guard !Self.mysteryTreasureIds.contains(itemId) else { continue }
+            // Only push real catalog shop items to /shop — non-shop prizes
+            // (dog, quiz50, streakCrown, etc.) and mystery treasures must not
+            // enter /shop or they pollute shopOrder and Parent Dashboard.
+            guard Self.shopPrices[itemId] != nil else { continue }
             // Map the app id back to the server id (audit R5:
             // "buddy" in the app is "suga" on the server/website).
             // Compare against the server id so a website-bought

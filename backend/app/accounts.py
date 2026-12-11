@@ -110,6 +110,9 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 DEMO_EMAIL = "demo@gharlearn.com"
 DEMO_CODE = "123456"
 DEMO_CHILD_NAME = "Alex"
+DEMO_FRIEND_EMAIL = "demo-friend@gharlearn.com"
+DEMO_GROUP_CODE = "DEMO-4827"
+DEMO_GROUP_NAME = "Ghar Demo Family"
 
 
 _SCHEMA_READY = False
@@ -152,6 +155,93 @@ def _housekeeping(conn: sqlite3.Connection) -> None:
             conn.rollback()
         except Exception:
             pass
+
+
+def _ensure_demo_leaderboard(conn, parent_id: str, child_id: str, now: float) -> None:
+    """Seed a demo leaderboard group with one Premium demo friend —
+    but do NOT join the demo learner to it. The reviewer should see
+    the real flow (nickname, parental gate, group join, safeguards);
+    review notes give them DEMO_GROUP_CODE, and Maya is already inside
+    so Friend Games has an actual opponent once they join. Demo-only
+    rows. No-op until the leaderboard tables exist (fresh DBs create
+    them in leaderboard._db after accounts._db)."""
+    tables = {r["name"] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+    if not {"groups", "scores", "leaderboard_identity"} <= tables:
+        return
+    # Demo friend: a separate Premium parent + learner, because paid
+    # duels require Premium on BOTH sides and a real child identity.
+    frow = conn.execute("SELECT id FROM parents WHERE email = ?",
+                        (DEMO_FRIEND_EMAIL,)).fetchone()
+    friend_parent_id = frow["id"] if frow else secrets.token_hex(12)
+    if not frow:
+        conn.execute("INSERT INTO parents (id, email, created_at) VALUES (?, ?, ?)",
+                     (friend_parent_id, DEMO_FRIEND_EMAIL, now))
+    pcols = [r["name"] for r in conn.execute("PRAGMA table_info(parents)").fetchall()]
+    sets = [c + " = 1" for c in ("unlocked", "unlocked_apple") if c in pcols]
+    if sets:
+        conn.execute(f"UPDATE parents SET {', '.join(sets)} WHERE id = ?",
+                     (friend_parent_id,))
+    fkid = conn.execute(
+        "SELECT id FROM children WHERE parent_id = ? ORDER BY created_at LIMIT 1",
+        (friend_parent_id,)).fetchone()
+    friend_child_id = fkid["id"] if fkid else secrets.token_hex(12)
+    if not fkid:
+        conn.execute(
+            "INSERT INTO children (id, parent_id, name, xp, quiz_free_used, created_at) "
+            "VALUES (?, ?, 'Maya', 180, 0, ?)",
+            (friend_child_id, friend_parent_id, now))
+    gcols = [r["name"] for r in conn.execute("PRAGMA table_info(groups)").fetchall()]
+    cols, vals = ["code", "created_at"], [DEMO_GROUP_CODE, now]
+    for col, val in (("name", DEMO_GROUP_NAME), ("owner_parent_id", friend_parent_id),
+                     ("owner_child_id", friend_child_id)):
+        if col in gcols:
+            cols.append(col); vals.append(val)
+    conn.execute(
+        f"INSERT OR IGNORE INTO groups ({', '.join(cols)}) "
+        f"VALUES ({', '.join('?' * len(cols))})", vals)
+    # One-time cleanup of the first seed (2026-12-10), which wrongly
+    # auto-joined Alex and made him group owner. Keyed to that exact
+    # state — demo learner as owner — so it can never remove a
+    # reviewer who joins through the real flow (joining never makes
+    # you owner). After this runs once, Maya owns the group.
+    if "owner_child_id" in gcols:
+        grow = conn.execute("SELECT owner_child_id FROM groups WHERE code = ?",
+                            (DEMO_GROUP_CODE,)).fetchone()
+        if grow and grow["owner_child_id"] == child_id:
+            ident = conn.execute(
+                "SELECT nickname FROM leaderboard_identity WHERE child_id = ? AND group_code = ?",
+                (child_id, DEMO_GROUP_CODE)).fetchone()
+            conn.execute("DELETE FROM leaderboard_identity WHERE child_id = ? AND group_code = ?",
+                         (child_id, DEMO_GROUP_CODE))
+            if ident:
+                conn.execute("DELETE FROM scores WHERE group_code = ? AND nickname = ?",
+                             (DEMO_GROUP_CODE, ident["nickname"]))
+            owner_sets = ["owner_child_id = ?"]
+            owner_vals = [friend_child_id]
+            if "owner_parent_id" in gcols:
+                owner_sets.append("owner_parent_id = ?")
+                owner_vals.append(friend_parent_id)
+            conn.execute(f"UPDATE groups SET {', '.join(owner_sets)} WHERE code = ?",
+                         (*owner_vals, DEMO_GROUP_CODE))
+    scols = [r["name"] for r in conn.execute("PRAGMA table_info(scores)").fetchall()]
+    for kid_id, nick, owner, xp in ((friend_child_id, "Maya", friend_parent_id, 180),):
+        conn.execute(
+            """INSERT INTO leaderboard_identity
+                 (child_id, group_code, nickname, group_name, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(child_id) DO UPDATE SET
+                 group_code = excluded.group_code, nickname = excluded.nickname,
+                 group_name = excluded.group_name, updated_at = excluded.updated_at""",
+            (kid_id, DEMO_GROUP_CODE, nick, DEMO_GROUP_NAME, now))
+        cols = ["group_code", "nickname", "xp", "quiz_streak_best",
+                "quiz_correct_total", "missions_done", "day_streak", "updated_at"]
+        vals = [DEMO_GROUP_CODE, nick, xp, 4, 18, 3, 0, now]
+        if "parent_id" in scols:
+            cols.append("parent_id"); vals.append(owner)
+        conn.execute(
+            f"INSERT OR IGNORE INTO scores ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' * len(cols))})", vals)
 
 
 def _ensure_demo_account(conn: sqlite3.Connection) -> None:
@@ -197,11 +287,14 @@ def _ensure_demo_account(conn: sqlite3.Connection) -> None:
         "SELECT id FROM children WHERE parent_id = ? ORDER BY created_at LIMIT 1",
         (parent_id,),
     ).fetchone()
-    if not kid:
+    if kid:
+        child_id = kid["id"]
+    else:
+        child_id = secrets.token_hex(12)
         conn.execute(
             "INSERT INTO children (id, parent_id, name, xp, quiz_free_used, created_at) "
             "VALUES (?, ?, ?, 0, 0, ?)",
-            (secrets.token_hex(12), parent_id, DEMO_CHILD_NAME, now),
+            (child_id, parent_id, DEMO_CHILD_NAME, now),
         )
     # Game notifications on, matching the app's default-on.
     conn.execute(
@@ -212,6 +305,7 @@ def _ensure_demo_account(conn: sqlite3.Connection) -> None:
         "UPDATE parent_prefs SET game_notify = 1 WHERE parent_id = ?",
         (parent_id,),
     )
+    _ensure_demo_leaderboard(conn, parent_id, child_id, now)
 
 
 def _db() -> sqlite3.Connection:
@@ -669,8 +763,14 @@ def _db() -> sqlite3.Connection:
         """CREATE TABLE IF NOT EXISTS parent_prefs (
                parent_id TEXT PRIMARY KEY,
                game_notify INTEGER NOT NULL DEFAULT 0,
+               streak_notify INTEGER NOT NULL DEFAULT 1,
                FOREIGN KEY (parent_id) REFERENCES parents(id))"""
     )
+    pref_cols = [r["name"] for r in conn.execute("PRAGMA table_info(parent_prefs)").fetchall()]
+    if "streak_notify" not in pref_cols:
+        conn.execute(
+            "ALTER TABLE parent_prefs ADD COLUMN streak_notify INTEGER NOT NULL DEFAULT 1"
+        )
     # App Store review demo account (2026-12-06): seed it once the
     # schema exists, so the reviewer can sign in with the fixed code.
     _ensure_demo_account(conn)
@@ -921,6 +1021,13 @@ def request_link(body: RequestLinkIn, request: Request):
         raise HTTPException(status_code=422, detail="Enter a valid email address")
     conn = _db()
     try:
+        # App Store Review demo account: never send a real email via Resend or
+        # trip the 10/hr email rate limit — the reviewer always uses DEMO_CODE.
+        # Also re-ensure the demo row exists in case a prior test deleted it.
+        if email == DEMO_EMAIL:
+            _ensure_demo_account(conn)
+            conn.commit()
+            return {"ok": True}
         _enforce_signin_rate_limits(conn, request, email)
         row = conn.execute("SELECT id FROM parents WHERE email = ?", (email,)).fetchone()
         if row:
@@ -1016,6 +1123,7 @@ def _session_for_parent(conn: sqlite3.Connection, parent_id: str) -> dict:
     return {
         "session_token": session_token,
         "email": parent["email"],
+        "unlocked": bool(parent["unlocked"] or parent["unlocked_apple"]),
         "children": [
             {"id": k["id"], "name": k["name"], "xp": k["xp"], "quiz_free_used": k["quiz_free_used"]}
             for k in kids
@@ -1086,12 +1194,17 @@ def verify_code(body: VerifyCodeIn, request: Request):
             demo = conn.execute(
                 "SELECT id FROM parents WHERE email = ?", (email,)
             ).fetchone()
+            if not demo:
+                # Re-seed if a reviewer tested Delete Account on the demo account.
+                _ensure_demo_account(conn)
+                conn.commit()
+                demo = conn.execute(
+                    "SELECT id FROM parents WHERE email = ?", (email,)
+                ).fetchone()
             if demo:
                 payload = _session_for_parent(conn, demo["id"])
                 _log_signin(conn, demo["id"], "demo")
                 return payload
-            # Seed should have created it (_db calls _ensure_demo_account);
-            # fail closed like any other bad code if it somehow is not there.
             raise HTTPException(status_code=401, detail="Code expired or incorrect")
         # The latest unused code for this email is the only live one
         # (a fresh request invalidates earlier codes).
@@ -1918,6 +2031,40 @@ def set_game_notifications(body: GameNotifyIn, request: Request):
         conn.close()
 
 
+@router.get("/streak-notifications")
+def get_streak_notifications(request: Request):
+    """Whether this parent opted into 7 PM streak reminder pushes."""
+    conn = _db()
+    try:
+        parent = _parent_from_session(conn, request)
+        row = conn.execute(
+            "SELECT streak_notify FROM parent_prefs WHERE parent_id = ?",
+            (parent["id"],),
+        ).fetchone()
+        return {"enabled": bool(row["streak_notify"]) if row else True,
+                "set": row is not None}
+    finally:
+        conn.close()
+
+
+@router.post("/streak-notifications")
+def set_streak_notifications(body: GameNotifyIn, request: Request):
+    """Opt this parent into (or out of) 7 PM streak reminder pushes while
+    allowing duel-game notifications to remain active independently."""
+    conn = _db()
+    try:
+        parent = _parent_from_session(conn, request)
+        conn.execute(
+            """INSERT INTO parent_prefs (parent_id, streak_notify) VALUES (?, ?)
+               ON CONFLICT(parent_id) DO UPDATE SET streak_notify = excluded.streak_notify""",
+            (parent["id"], 1 if body.enabled else 0),
+        )
+        conn.commit()
+        return {"ok": True, "enabled": body.enabled}
+    finally:
+        conn.close()
+
+
 class StreakReminderIn(BaseModel):
     force: bool = False
 
@@ -1963,6 +2110,12 @@ def run_streak_reminders(body: StreakReminderIn, request: Request):
         sent, already, no_token = 0, 0, 0
         errors = []
         for r in rows:
+            pref = conn.execute(
+                "SELECT streak_notify FROM parent_prefs WHERE parent_id = ?",
+                (r["parent_id"],),
+            ).fetchone()
+            if pref is not None and not bool(pref["streak_notify"]):
+                continue
             logged = conn.execute(
                 "SELECT 1 FROM reminder_log WHERE child_id = ? AND day = ?",
                 (r["child_id"], today),
@@ -2428,7 +2581,7 @@ def save_myghar(child_id: str, body: MyGharIn, request: Request):
         conn.close()
 
 
-GAMES = ("balloon", "baghchal", "chess", "memory", "scramble", "fetch", "places")
+GAMES = ("balloon", "baghchal", "chess", "memory", "scramble", "fetch", "places", "househunt", "suga_talk", "shaky")
 
 
 class GameIn(BaseModel):

@@ -19,6 +19,7 @@ final class SugaRiveDriver: ObservableObject {
     @Published fileprivate(set) var pose: ActivePose = .idle
     @Published fileprivate(set) var hopPulse = false
 
+    fileprivate var ownerID: ObjectIdentifier?
     fileprivate var riveTap: () -> Void = {}
     fileprivate var riveTalk: () -> Void = {}
     fileprivate var riveEat: () -> Void = {}
@@ -168,7 +169,7 @@ private struct Animated3DSugaView: View {
         )
         .offset(y: driver.hopPulse ? -6 : (isIdleFlapping ? (flutter ? -4 : -1) : (breathing ? -2.2 : 1.8)))
         .animation(.easeInOut(duration: 1.55).repeatForever(autoreverses: true), value: breathing)
-        .animation(.easeInOut(duration: 0.16).repeatForever(autoreverses: true), value: flutter)
+        .animation(isFlappingNow || driver.pose == .eat ? .easeInOut(duration: 0.16).repeatForever(autoreverses: true) : .easeOut(duration: 0.15), value: flutter)
         .animation(.spring(response: 0.24, dampingFraction: 0.55), value: driver.hopPulse)
         .animation(.easeInOut(duration: 0.45), value: idleHeadTilt)
         .contentShape(Rectangle())
@@ -178,7 +179,14 @@ private struct Animated3DSugaView: View {
         }
         .onAppear {
             breathing = true
-            flutter = true
+            flutter = isFlappingNow || driver.pose == .eat
+        }
+        .onDisappear {
+            breathing = false
+            flutter = false
+        }
+        .onChange(of: isFlappingNow || driver.pose == .eat) { _, active in
+            flutter = active
         }
         // Autonomous blink loop: natural 2.6–4.8s blinks (+ occasional cute double-blink).
         .task {
@@ -240,6 +248,7 @@ private struct RiveSugaInner: View {
         rive.view()
             .onAppear {
                 let model = rive
+                driver.ownerID = ObjectIdentifier(model)
                 model.play()
                 driver.riveTap = { [weak model] in model?.triggerInput("tap") }
                 driver.riveTalk = { [weak model] in model?.triggerInput("talk") }
@@ -248,10 +257,13 @@ private struct RiveSugaInner: View {
             }
             .onDisappear {
                 rive.pause()
-                driver.riveTap = {}
-                driver.riveTalk = {}
-                driver.riveEat = {}
-                driver.riveCelebrate = {}
+                if driver.ownerID == ObjectIdentifier(rive) {
+                    driver.ownerID = nil
+                    driver.riveTap = {}
+                    driver.riveTalk = {}
+                    driver.riveEat = {}
+                    driver.riveCelebrate = {}
+                }
             }
             .onTapGesture {
                 rive.triggerInput("tap")

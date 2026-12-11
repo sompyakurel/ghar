@@ -116,9 +116,11 @@ struct WordScrambleSoloView: View {
         builtTiles.joined()
     }
 
+    @State private var finishedAt: Date?
+
     private var elapsedMs: Int {
         guard let startedAt else { return 0 }
-        return Int(Date().timeIntervalSince(startedAt) * 1000) + penaltyMs
+        return Int((finishedAt ?? Date()).timeIntervalSince(startedAt) * 1000) + penaltyMs
     }
 
     /// Best (most words solved correctly) for the current difficulty.
@@ -159,9 +161,11 @@ struct WordScrambleSoloView: View {
                     Text("🔤 Word Scramble")
                         .font(.title2).bold()
                     Spacer()
-                    Text("Word \(min(index + 1, max(words.count, 1)))/\(words.count)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                    if !words.isEmpty {
+                        Text("Word \(min(index + 1, max(words.count, 1)))/\(words.count)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
                     Text("Solved: \(solvedCount)")
                         .font(.subheadline).bold()
                     Text(difficulty.label)
@@ -205,7 +209,7 @@ struct WordScrambleSoloView: View {
                                 VStack(spacing: 2) {
                                     Text("\(diff.emoji) \(diff.label) · \(diff.subtitle)")
                                         .font(.headline)
-                                    Text("\(diff.range.lowerBound)–\(diff.range.upperBound == 99 ? "6+" : String(diff.range.upperBound)) letters")
+                                    Text(diff.range.upperBound == 99 ? "\(diff.range.lowerBound)+ letters" : "\(diff.range.lowerBound)–\(diff.range.upperBound) letters")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -257,6 +261,7 @@ struct WordScrambleSoloView: View {
                     }
                     .padding()
                 } else if let current {
+                    ScrollView {
                     VStack(spacing: 14) {
                         Text(useDevanagari ? current.word.romanized : current.word.devanagari)
                             .font(.system(size: useDevanagari ? 34 : 44)).bold()
@@ -315,7 +320,8 @@ struct WordScrambleSoloView: View {
                         }
                     }
                     .padding(.horizontal)
-                    Spacer()
+                    .padding(.vertical, 12)
+                    }
                 }
             }
             .navigationTitle("Word Scramble")
@@ -354,7 +360,9 @@ struct WordScrambleSoloView: View {
             .flatMap { $0.words }
             .filter { word in
                 let tiles = SoloScrambleWord.makeTiles(for: word, devanagari: useDevanagari)
-                guard band.contains(tiles.count) else { return false }
+                guard band.contains(tiles.count), tiles.count <= 12 else { return false }
+                // Skip multi-word phrases — a scramble is one word.
+                guard !word.romanized.contains(" "), !word.devanagari.contains(" ") else { return false }
                 let key = tiles.joined()
                 guard !seen.contains(key) else { return false }
                 seen.insert(key)
@@ -369,6 +377,7 @@ struct WordScrambleSoloView: View {
         solvedCurrent = false
         solvedCount = 0
         startedAt = Date()
+        finishedAt = nil
         penaltyMs = 0
         finished = false
         xpPaid = 0
@@ -435,6 +444,7 @@ struct WordScrambleSoloView: View {
         if index + 1 < words.count {
             index += 1
         } else {
+            finishedAt = Date()
             finished = true
             // Best = most words solved correctly, per difficulty
             // (the website's rule). A tie is not a new best.
@@ -459,7 +469,9 @@ fileprivate struct SoloScrambleWord {
             let clean = word.devanagari.replacingOccurrences(of: " ", with: "")
             return Array(clean).map { String($0) }
         } else {
-            return Array(word.romanized.lowercased()).map { String($0) }
+            // Letters only: spaces and punctuation would otherwise become
+            // invisible/impossible tiles in multi-word phrases.
+            return word.romanized.lowercased().filter { $0.isLetter }.map { String($0) }
         }
     }
 

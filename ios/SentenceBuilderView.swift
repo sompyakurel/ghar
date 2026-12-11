@@ -231,6 +231,8 @@ struct SentenceBuilderView: View {
     // MARK: - Game logic
 
     private func startRound() {
+        // A re-appear mid-round must not wipe progress.
+        if !sessionRounds.isEmpty && phase == .build { return }
         // Fresh shuffle of both rounds on every run — the sentences
         // used to arrive in the same order every time (Som,
         // 2026-10-23). The word tiles were already shuffled.
@@ -375,11 +377,12 @@ enum BuilderSentences {
 /// plays even with the silent switch on (uses the playback audio session).
 private enum CorrectDing {
     private static var engine: AVAudioEngine?
+    private static let queue = DispatchQueue(label: "ghar.correctding.builder", qos: .userInitiated)
 
     static func play() {
         // Audio session setup off the main thread (setActive on main
         // triggers a purple runtime warning about UI unresponsiveness).
-        DispatchQueue.global(qos: .userInitiated).async {
+        queue.async {
             do {
                 try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
                 try AVAudioSession.sharedInstance().setActive(true)
@@ -391,6 +394,7 @@ private enum CorrectDing {
     private static func playEngineSound() {
 
         let engine = AVAudioEngine()
+        self.engine?.stop()
         self.engine = engine // retain while playing
 
         let sampleRate = 44_100.0
@@ -416,9 +420,9 @@ private enum CorrectDing {
         engine.connect(player, to: engine.mainMixerNode, format: format)
         do { try engine.start() } catch { return }
         player.scheduleBuffer(buffer) {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            queue.asyncAfter(deadline: .now() + 0.1) {
                 engine.stop()
-                CorrectDing.engine = nil
+                if CorrectDing.engine === engine { CorrectDing.engine = nil }
             }
         }
         player.play()

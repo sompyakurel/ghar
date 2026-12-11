@@ -52,6 +52,16 @@ _CODE_WORDS = [
 ]
 
 
+def _active_day_streak(count, last_day) -> int:
+    """Current streak only: the stored count while the last active
+    day is today or yesterday (Eastern), otherwise 0."""
+    if count is None:
+        return 0
+    today = _today_eastern()
+    yesterday = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
+    return int(count) if last_day in (today, yesterday) else 0
+
+
 def _optional_parent(conn: sqlite3.Connection, request: Request):
     """Resolve the Bearer session token to a parent row, or None when no
     token is sent. The iOS app posts scores without a parent session
@@ -538,15 +548,15 @@ def submit_score(s: ScoreIn, request: Request):
             total_v = min(total_v, base_total + 100)
             missions_v = min(missions_v, base_missions + 25)
             day_v = min(day_v, base_day + 7)
-        # Server-authoritative daily streak (2026-12-02): the board's
-        # day streak should reflect the child's real streak from the
-        # server's own streaks table, not only what the client posts.
-        # The app's local streak can lag (or sit at 0 after a reinstall
-        # / before the sync runs) while the server already holds the
-        # true count. Look the player up by their leaderboard identity
-        # (group + nickname -> child) and take the max. Players without
-        # an identity keep whatever was posted. A lookup failure must
-        # never block the score post.
+        # Server-authoritative daily streak: for an account-backed
+        # player, the board shows the child's CURRENT streak from the
+        # streaks table — exactly, not a max. A streak can break and
+        # restart lower, and it expires when the last active day is
+        # neither today nor yesterday (Eastern); MAX-merging it pinned
+        # the board at an old higher number forever. The app syncs
+        # progress before posting its score, so this row is current.
+        # Players without an identity keep whatever was posted. A
+        # lookup failure must never block the score post.
         try:
             ident = conn.execute(
                 "SELECT child_id FROM leaderboard_identity WHERE group_code = ? AND nickname = ? COLLATE NOCASE",
@@ -554,11 +564,11 @@ def submit_score(s: ScoreIn, request: Request):
             ).fetchone()
             if ident:
                 srow = conn.execute(
-                    "SELECT count FROM streaks WHERE child_id = ?",
+                    "SELECT count, last_day FROM streaks WHERE child_id = ?",
                     (ident["child_id"],),
                 ).fetchone()
-                if srow and srow["count"] is not None:
-                    day_v = max(day_v, srow["count"])
+                if srow is not None:
+                    day_v = _active_day_streak(srow["count"], srow["last_day"])
         except Exception:
             pass
         _league_sync(conn, group_code)
@@ -571,7 +581,7 @@ def submit_score(s: ScoreIn, request: Request):
                  quiz_streak_best = MAX(scores.quiz_streak_best, excluded.quiz_streak_best),
                  quiz_correct_total = MAX(scores.quiz_correct_total, excluded.quiz_correct_total),
                  missions_done = MAX(scores.missions_done, excluded.missions_done),
-                 day_streak = MAX(scores.day_streak, excluded.day_streak),
+                 day_streak = excluded.day_streak,
                  updated_at = excluded.updated_at,
                  parent_id = COALESCE(scores.parent_id, excluded.parent_id)""",
             (group_code, nickname, xp_v, streak_v,
@@ -1090,8 +1100,16 @@ def get_rankings(code: str, request: Request):
                 ).fetchall()
             }
         rows = conn.execute(
-            """SELECT nickname, xp, quiz_streak_best, quiz_correct_total, missions_done, day_streak, updated_at
-               FROM scores WHERE group_code = ? ORDER BY xp DESC""",
+            """SELECT s.nickname, s.xp, s.quiz_streak_best, s.quiz_correct_total,
+                      s.missions_done, s.day_streak, s.updated_at,
+                      ident.child_id AS streak_child_id,
+                      st.count AS streak_count, st.last_day AS streak_last_day
+               FROM scores s
+               LEFT JOIN leaderboard_identity ident
+                 ON ident.group_code = s.group_code
+                AND ident.nickname = s.nickname COLLATE NOCASE
+               LEFT JOIN streaks st ON st.child_id = ident.child_id
+               WHERE s.group_code = ? ORDER BY s.xp DESC""",
             (code,),
         ).fetchall()
         rows = [r for r in rows if r["nickname"] not in blocked]
@@ -1148,7 +1166,8 @@ def get_rankings(code: str, request: Request):
                     "quiz_streak_best": r["quiz_streak_best"],
                     "quiz_correct_total": r["quiz_correct_total"],
                     "missions_done": r["missions_done"],
-                    "day_streak": r["day_streak"],
+                    "day_streak": (_active_day_streak(r["streak_count"], r["streak_last_day"])
+                                   if r["streak_child_id"] else r["day_streak"]), 
                     "reactions": received.get(r["nickname"], {}),
                     "league": {
                         "tier": LEAGUES[league_map.get(r["nickname"], (0, 0))[0]],

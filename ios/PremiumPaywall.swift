@@ -48,12 +48,21 @@ final class PremiumManager: ObservableObject {
                 guard case .verified(let t) = result,
                       t.productID == Self.productID else { continue }
                 if t.revocationDate != nil {
-                    self?.isUnlocked = false // refunded / revoked
+                    await t.finish()
+                    // Apple refund only revokes the Apple rail. A signed-in
+                    // parent may still own Premium through Stripe, so let
+                    // /me decide instead of clearing the flag outright.
+                    if AuthService.shared.isSignedIn {
+                        await AuthService.shared.refreshPremiumAfterAppleRevocation()
+                    } else {
+                        self?.isUnlocked = false
+                    }
                 } else {
                     self?.isUnlocked = true
-                    await self?.claim(jws: result.jwsRepresentation)
+                    await t.finish()
+                    let jws = result.jwsRepresentation
+                    Task { await self?.claim(jws: jws) }
                 }
-                await t.finish()
             }
         }
         Task { await loadProduct(); await checkEntitlements() }
@@ -76,13 +85,29 @@ final class PremiumManager: ObservableObject {
 
     /// If this Apple ID already owns the unlock, flip the flag silently.
     func checkEntitlements() async {
+        var foundApple = false
         for await result in Transaction.currentEntitlements {
-            guard case .verified(let t) = result else { continue }
-            if t.productID == Self.productID {
-                isUnlocked = true
-                await claim(jws: result.jwsRepresentation)
-                return
-            }
+            guard case .verified(let t) = result,
+                  t.productID == Self.productID,
+                  t.revocationDate == nil else { continue }
+            foundApple = true
+            isUnlocked = true
+            await claim(jws: result.jwsRepresentation)
+            return
+        }
+        // A stored session token counts as signed in here, even if
+        // AuthService.restoreSession() has not run yet. Otherwise this
+        // launch check can race session restore and clear a Stripe/demo
+        // unlock before /me has a chance to confirm it (and offline,
+        // nothing would restore it). refreshMe() owns clearing the flag
+        // for signed-in parents; sign-out/delete reset it explicitly.
+        if !foundApple && !AuthService.shared.isSignedIn
+            && KeychainStore.loadSessionToken() == nil {
+            #if DEBUG
+            if !Self.isTestFlight { isUnlocked = false }
+            #else
+            isUnlocked = false
+            #endif
         }
     }
 
@@ -137,13 +162,15 @@ final class PremiumManager: ObservableObject {
         guard AuthService.shared.isSignedIn else { return }
         for await result in Transaction.currentEntitlements {
             guard case .verified(let t) = result,
-                  t.productID == Self.productID else { continue }
+                  t.productID == Self.productID,
+                  t.revocationDate == nil else { continue }
             await claim(jws: result.jwsRepresentation)
             return
         }
     }
 
     func purchase() async {
+        errorMessage = nil
         guard let product else {
             errorMessage = "Couldn't reach the App Store. Check your connection and try again."
             return
@@ -160,8 +187,9 @@ final class PremiumManager: ObservableObject {
                 switch verification {
                 case .verified(let transaction):
                     isUnlocked = true
-                    await claim(jws: verification.jwsRepresentation)
                     await transaction.finish()
+                    let jws = verification.jwsRepresentation
+                    Task { await self.claim(jws: jws) }
                 case .unverified:
                     errorMessage = "Purchase couldn't be verified. Try Restore Purchases."
                 }
@@ -178,6 +206,7 @@ final class PremiumManager: ObservableObject {
     }
 
     func restore() async {
+        errorMessage = nil
         isPurchasing = true
         defer { isPurchasing = false }
         do {
@@ -201,6 +230,7 @@ struct PaywallView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showingGiftSheet = false
     @State private var pendingGateAction: GateAction?
+    @State private var approvedGateAction: GateAction?
 
     private var priceHeadline: String {
         if let price = premium.product?.displayPrice {
@@ -268,6 +298,7 @@ struct PaywallView: View {
                         pendingGateAction = .restore
                     }
                     .font(.subheadline)
+                    .disabled(premium.isPurchasing)
 
                     // Gift Ghar: gated behind ParentalGateView (Kids Category
                     // Guideline 1.3 — external App Store URL & system share sheet).
@@ -277,6 +308,7 @@ struct PaywallView: View {
                         Label("Gift Ghar", systemImage: "gift.fill")
                     }
                     .font(.subheadline)
+                    .disabled(premium.isPurchasing)
                     .sheet(isPresented: $showingGiftSheet) {
                         GiftGharSheet(displayPrice: premium.product?.displayPrice)
                     }
@@ -295,6 +327,9 @@ struct PaywallView: View {
                     Button("Close") { dismiss() }
                 }
             }
+            .onAppear {
+                premium.errorMessage = nil
+            }
             .task {
                 if premium.product == nil {
                     await premium.loadProduct()
@@ -303,21 +338,21 @@ struct PaywallView: View {
             .sheet(isPresented: Binding(
                 get: { pendingGateAction != nil },
                 set: { if !$0 { pendingGateAction = nil } }
-            )) {
+            ), onDismiss: {
+                guard let action = approvedGateAction else { return }
+                approvedGateAction = nil
+                switch action {
+                case .purchase:
+                    Task { await premium.purchase() }
+                case .restore:
+                    Task { await premium.restore() }
+                case .gift:
+                    showingGiftSheet = true
+                }
+            }) {
                 let action = pendingGateAction
                 ParentalGateView {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                        switch action {
-                        case .purchase:
-                            Task { await premium.purchase() }
-                        case .restore:
-                            Task { await premium.restore() }
-                        case .gift:
-                            showingGiftSheet = true
-                        case .none:
-                            break
-                        }
-                    }
+                    approvedGateAction = action
                 }
             }
             .onChange(of: premium.isUnlocked) { _, unlocked in
@@ -348,6 +383,7 @@ struct ParentalGateView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var progress = 0.0
     @State private var timer: Timer?
+    @State private var completed = false
 
     private let holdSeconds = 2.5
 
@@ -391,16 +427,16 @@ struct ParentalGateView: View {
     }
 
     private func startHold() {
-        guard timer == nil, progress < 1 else { return }
+        guard timer == nil, !completed, progress < 1 else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { t in
-            DispatchQueue.main.async {
-                progress += 0.05 / holdSeconds
-                if progress >= 1 {
-                    t.invalidate()
-                    timer = nil
-                    dismiss()
-                    onPassed()
-                }
+            guard !completed else { t.invalidate(); return }
+            progress += 0.05 / holdSeconds
+            if progress >= 1 {
+                completed = true
+                t.invalidate()
+                timer = nil
+                dismiss()
+                onPassed()
             }
         }
     }

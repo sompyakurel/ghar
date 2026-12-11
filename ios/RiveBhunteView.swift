@@ -8,6 +8,7 @@ import RiveRuntime
 /// The Rive view wires these closures to its RiveViewModel when it appears.
 /// When Rive isn't in the build, the closures are harmless no-ops.
 final class BhunteRiveDriver: ObservableObject {
+    fileprivate var ownerID: ObjectIdentifier?
     var celebrate: () -> Void = {}
     var pet: () -> Void = {}
     var eat: () -> Void = {}
@@ -86,6 +87,8 @@ private struct RiveBhunteInner: View {
         rive.view()
             .onAppear {
                 let model = rive
+                let id = ObjectIdentifier(model)
+                driver.ownerID = id
                 // Resume if SwiftUI kept the RiveViewModel alive across a
                 // tab switch after onDisappear paused it.
                 model.play()
@@ -102,11 +105,14 @@ private struct RiveBhunteInner: View {
             }
             .onDisappear {
                 rive.pause()
-                driver.pet = {}
-                driver.celebrate = {}
-                driver.eat = {}
-                driver.setWalk = { _ in }
-                driver.setSleep = { _ in }
+                if driver.ownerID == ObjectIdentifier(rive) {
+                    driver.ownerID = nil
+                    driver.pet = {}
+                    driver.celebrate = {}
+                    driver.eat = {}
+                    driver.setWalk = { _ in }
+                    driver.setSleep = { _ in }
+                }
             }
             .onTapGesture {
                 rive.triggerInput("pet")

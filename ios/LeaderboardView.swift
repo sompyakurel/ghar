@@ -505,6 +505,19 @@ final class LeaderboardSync: ObservableObject {
         lastSync = now
         Task { await LeaderboardAPI.submitScore(groupCode: code, nickname: name) }
     }
+
+    /// Immediate, awaited score post. Board refresh uses this instead
+    /// of syncSoon(): the debounced fire-and-forget post raced the
+    /// rankings fetch, so a just-earned streak/XP could still show
+    /// the old board row.
+    func syncNow() async {
+        guard let code = UserDefaults.standard.string(forKey: "ghar.leaderboard.groupCode"),
+              let name = UserDefaults.standard.string(forKey: "ghar.leaderboard.nickname"),
+              !code.isEmpty, !name.isEmpty else { return }
+        lastSync = Date()
+        pending = false
+        await LeaderboardAPI.submitScore(groupCode: code, nickname: name)
+    }
 }
 
 // MARK: - Leaderboard view (the 🏆 tab)
@@ -615,6 +628,31 @@ struct LeaderboardView: View {
             }
         }
         .navigationTitle("Leaderboard")
+        // Hosted on the outer Group so they survive rankingsView <-> setupView
+        // swaps: the kicked alert, the Friend Games deep link (push tap or home
+        // banner before a group identity has loaded), and the empty-identity
+        // auto-sync that rankingsView's own .task could never run.
+        .alert("You've been removed from this group", isPresented: $showingKickedAlert) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text("The group leader or a co-leader removed you. You can join a different group with a new code.")
+        }
+        .navigationDestination(isPresented: $showFriendGames) {
+            FriendGamesView(pack: pack)
+        }
+        .task {
+            if groupCode.isEmpty || nickname.isEmpty {
+                await SyncEngine.shared.syncNow()
+                let syncedCode = UserDefaults.standard.string(forKey: "ghar.leaderboard.groupCode") ?? ""
+                let syncedNick = UserDefaults.standard.string(forKey: "ghar.leaderboard.nickname") ?? ""
+                let syncedName = UserDefaults.standard.string(forKey: "ghar.leaderboard.groupName") ?? ""
+                if !syncedCode.isEmpty && !syncedNick.isEmpty {
+                    groupCode = syncedCode
+                    nickname = syncedNick
+                    groupName = syncedName
+                }
+            }
+        }
     }
 
     // MARK: Setup (two steps: nickname first, then create or join)
@@ -992,10 +1030,6 @@ struct LeaderboardView: View {
             }
             .buttonStyle(.plain)
             .padding(.horizontal)
-            .navigationDestination(isPresented: $showFriendGames) {
-                FriendGamesView(pack: pack)
-            }
-
             // Games: solo + local 2-player, all seven in one
             // collapsible section. Duels stay in Play with friends.
             gamesSection
@@ -1218,6 +1252,7 @@ struct LeaderboardView: View {
             .confirmationDialog("Leave this group?", isPresented: $showingLeaveConfirm, titleVisibility: .visible) {
                 Button("Leave group", role: .destructive) {
                     LeaderboardAPI.deleteIdentity()
+                    UserDefaults.standard.removeObject(forKey: "ghar.leaderboard.cachedPlayers")
                     groupCode = ""; nickname = ""; groupName = ""; identityChildId = ""; players = []
                     setupStep = 1; nameInput = ""; codeInput = ""; confirmedName = ""
                 }
@@ -1235,6 +1270,10 @@ struct LeaderboardView: View {
                             // delete used to kick the user out while
                             // their scores stayed on the board.
                             deleteError = nil
+                            // Also drop the server identity, or the next sync
+                            // silently re-joins the group they just left.
+                            LeaderboardAPI.deleteIdentity()
+                            UserDefaults.standard.removeObject(forKey: "ghar.leaderboard.cachedPlayers")
                             groupCode = ""; nickname = ""; groupName = ""; identityChildId = ""; players = []
                             setupStep = 1; nameInput = ""; codeInput = ""; confirmedName = ""
                         } catch {
@@ -1249,11 +1288,8 @@ struct LeaderboardView: View {
             // Kicked (kick feature, 2026-12-05): the leader or a
             // co-leader removed this player — the identity is already
             // cleared, so this just explains why the board is gone.
-            .alert("You've been removed from this group", isPresented: $showingKickedAlert) {
-                Button("OK", role: .cancel) { }
-            } message: {
-                Text("The group leader or a co-leader removed you. You can join a different group with a new code.")
-            }
+            // (The kicked alert lives on the outer Group in `body` so it
+            // survives the switch from rankingsView to setupView.)
             // Claim ownership (2026-12-05): confirm first — it makes
             // you the leader, with kick + co-leader powers, and only
             // the first member to claim gets it.
@@ -1634,8 +1670,11 @@ struct LeaderboardView: View {
 
     private func refresh() async {
         guard !groupCode.isEmpty else { return }
-        // Push our latest stats first, then pull the board.
-        LeaderboardSync.shared.syncSoon()
+        // Push progress first (the server streak is authoritative),
+        // then await our score post, then pull the board. The old
+        // debounced fire-and-forget post raced this fetch.
+        await SyncEngine.shared.syncNow()
+        await LeaderboardSync.shared.syncNow()
         let hadPlayers = !players.isEmpty
         if !hadPlayers { loading = true }
         error = nil; staleNotice = false
@@ -1659,7 +1698,8 @@ struct LeaderboardView: View {
                     // 2026-12-05): clear the local identity so the
                     // setup screen shows, and tell the player why.
                     LeaderboardAPI.deleteIdentity()
-                    groupCode = ""; nickname = ""; groupName = ""; players = []
+                    UserDefaults.standard.removeObject(forKey: "ghar.leaderboard.cachedPlayers")
+                    groupCode = ""; nickname = ""; groupName = ""; identityChildId = ""; players = []
                     setupStep = 1; nameInput = ""; codeInput = ""; confirmedName = ""
                     ownerNickname = nil; adminNicknames = []; isOwner = false; isAdmin = false
                     loading = false

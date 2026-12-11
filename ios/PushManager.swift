@@ -96,6 +96,10 @@ final class PushManager: ObservableObject {
     private static let registeredKey = "ghar.push.registeredToken"
     private static let pendingUnregisterKey = "ghar.push.pendingUnregister"
 
+    /// Ensures we ask iOS for a fresh APNs device token once per launch
+    /// when notifications are authorized, so rotated tokens never go stale.
+    private var didRefreshAPNsThisLaunch = false
+
     private init() {
         isEnabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
         isGameEnabled = UserDefaults.standard.bool(forKey: Self.gameEnabledKey)
@@ -106,9 +110,9 @@ final class PushManager: ObservableObject {
     /// for both — the endpoint decides, not the key.)
     private var isSandbox: Bool {
         #if DEBUG
-        // TestFlight builds use production APNs even if compiled with DEBUG.
-        let isTestFlight = Bundle.main.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt"
-        return !isTestFlight
+        // Xcode/dev installs embed a provisioning profile and use APNs sandbox;
+        // TestFlight and App Store builds strip it and use production APNs.
+        return Bundle.main.path(forResource: "embedded", ofType: "mobileprovision") != nil
         #else
         return false
         #endif
@@ -144,6 +148,13 @@ final class PushManager: ObservableObject {
                 }
             }
         }
+        if (isEnabled || isGameEnabled) && !didRefreshAPNsThisLaunch {
+            let status = await authorizationStatus()
+            if status == .authorized || status == .provisional || status == .ephemeral {
+                didRefreshAPNsThisLaunch = true
+                UIApplication.shared.registerForRemoteNotifications()
+            }
+        }
         guard isEnabled || isGameEnabled, AuthService.shared.isSignedIn, let token = deviceToken else { return }
         guard token != registeredToken else { return }
         do {
@@ -168,6 +179,10 @@ final class PushManager: ObservableObject {
         guard granted else { return false }
         remindersExplicit = true
         isEnabled = true
+        if AuthService.shared.isSignedIn,
+           let body = try? JSONEncoder().encode(GameNotifyBody(enabled: true)) {
+            _ = try? await AuthService.shared.authorizedData(path: "/accounts/streak-notifications", method: "POST", jsonBody: body)
+        }
         UIApplication.shared.registerForRemoteNotifications()
         await registerIfNeeded()
         await defaultGameNotificationsIfAllowed()
@@ -267,6 +282,10 @@ final class PushManager: ObservableObject {
     func disable() async {
         remindersExplicit = true
         isEnabled = false
+        if AuthService.shared.isSignedIn,
+           let body = try? JSONEncoder().encode(GameNotifyBody(enabled: false)) {
+            _ = try? await AuthService.shared.authorizedData(path: "/accounts/streak-notifications", method: "POST", jsonBody: body)
+        }
         guard !isGameEnabled else { return }
         registeredToken = nil
         if let token = deviceToken {

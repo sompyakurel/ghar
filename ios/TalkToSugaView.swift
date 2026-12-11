@@ -13,12 +13,15 @@ struct TalkToSugaView: View {
 
     @AppStorage("ghar.xp.total") private var totalXP = 0
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var compare = SpeakCompare(wordID: "suga-talk")
     @StateObject private var sugaDriver = SugaRiveDriver()
     @State private var queue: [Word] = []
     @State private var index = 0
     @State private var permissionDenied = false
+    @State private var showingSettingsGate = false
+    @State private var introPlayTask: Task<Void, Never>?
     @State private var finished = false
     @State private var xpPaid = 0
 
@@ -50,7 +53,27 @@ struct TalkToSugaView: View {
                 }
             }
             .onAppear { startSession() }
-            .onDisappear { compare.cleanup() }
+            .onDisappear {
+                introPlayTask?.cancel()
+                introPlayTask = nil
+                compare.cleanup()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background {
+                    introPlayTask?.cancel()
+                    compare.cleanup()
+                }
+            }
+            .sheet(isPresented: $showingSettingsGate) {
+                ParentalGateView(
+                    message: "Only a grown-up can open iPhone Settings. Press and hold the button below until it fills up.",
+                    footer: "Settings stays behind a grown-up check."
+                ) {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+            }
         }
     }
 
@@ -60,7 +83,10 @@ struct TalkToSugaView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
-            RiveSugaView(driver: sugaDriver, onTap: { playWord(word) })
+            RiveSugaView(driver: sugaDriver, onTap: {
+                guard !compare.isRecording else { return }
+                playWord(word)
+            })
                 .frame(width: 136, height: 136)
 
             VStack(spacing: 4) {
@@ -81,6 +107,7 @@ struct TalkToSugaView: View {
                     .font(.headline)
             }
             .buttonStyle(.bordered)
+            .disabled(compare.isRecording)
 
             if permissionDenied {
                 VStack(spacing: 8) {
@@ -89,9 +116,7 @@ struct TalkToSugaView: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                     Button("Open Settings") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) {
-                            UIApplication.shared.open(url)
-                        }
+                        showingSettingsGate = true
                     }
                     .font(.caption)
                     .buttonStyle(.bordered)
@@ -140,6 +165,13 @@ struct TalkToSugaView: View {
                             Label("Compare: \(parrotName) → Me", systemImage: "waveform")
                         }
                         .buttonStyle(.bordered)
+                    } else {
+                        Button {
+                            compare.playMe()
+                        } label: {
+                            Label("Hear me", systemImage: "play.fill")
+                        }
+                        .buttonStyle(.bordered)
                     }
                     HStack(spacing: 12) {
                         Button("Try again") { compare.reset() }
@@ -151,6 +183,13 @@ struct TalkToSugaView: View {
                         .tint(.orange)
                     }
                 }
+            }
+
+            if let err = compare.errorMessage {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
             }
 
             Spacer()
@@ -203,8 +242,11 @@ struct TalkToSugaView: View {
         let rest = audible.filter { !taughtIDs.contains($0.id) && !missedIDs.contains($0.id) }.shuffled()
         let combined = Array((taught + shaky + rest).prefix(3))
         queue = combined.isEmpty ? Array(words.shuffled().prefix(3)) : combined
+        introPlayTask?.cancel()
         if let first = queue.first {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            introPlayTask = Task {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled else { return }
                 playWord(first)
             }
         }

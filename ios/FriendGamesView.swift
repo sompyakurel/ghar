@@ -59,8 +59,12 @@ struct FriendGamesView: View {
     private var actionGame: FriendGame? {
         games.filter { game in
             guard game.status == "active" else { return false }
+            // Premium friend games stay locked for free accounts at every door.
+            guard let gid = game.gameID,
+                  FriendGamesAPI.canPlay(gid, isUnlocked: premium.isUnlocked) else { return false }
             if game.kind == .board { return game.myTurn == true }
-            return game.opponentPlayed == true && game.iPlayed != true
+            // Matches statusText: any active duel I haven't played yet.
+            return game.iPlayed != true
         }.max(by: { ($0.updatedAt ?? 0) < ($1.updatedAt ?? 0) })
     }
 
@@ -76,12 +80,20 @@ struct FriendGamesView: View {
     @State private var pendingRefreshedId: String?
 
     private func openPendingGame() {
+        // Don't race the initial load — load() calls openPendingGame() itself
+        // once the list is in.
+        guard !loading else { return }
         guard let pending = PushManager.shared.pendingGameId else { return }
         if let game = games.first(where: { $0.id == pending }) {
             PushManager.shared.pendingGameId = nil
             PushManager.shared.pendingChildId = nil
             pendingRefreshedId = nil
-            activeGame = game
+            if let gid = game.gameID,
+               !FriendGamesAPI.canPlay(gid, isUnlocked: premium.isUnlocked) {
+                showPaywall = true
+            } else {
+                activeGame = game
+            }
             return
         }
         if let targetChild = PushManager.shared.pendingChildId,
@@ -136,7 +148,11 @@ struct FriendGamesView: View {
                             Button("Try again") { Task { await load() } }
                         }
                     }
-                    if friends?.groupCode.isEmpty == true {
+                    if friends == nil {
+                        // Load failed — the error section above explains; don't
+                        // claim the group is empty.
+                        EmptyView()
+                    } else if friends?.groupCode.isEmpty == true {
                         Section {
                             Text("Your leaderboard group is your friends list. Create or join a group on the Leaderboard tab, then come back here to challenge each other.")
                                 .foregroundStyle(.secondary)
@@ -224,7 +240,7 @@ struct FriendGamesView: View {
                                 .foregroundStyle(.secondary)
                         } else {
                             ForEach(games) { game in
-                                FriendGameRow(game: game, pack: pack, onOpen: { activeGame = game })
+                                FriendGameRow(game: game, pack: pack, isUnlocked: premium.isUnlocked, onOpen: { activeGame = game })
                             }
                         }
                     }
@@ -234,7 +250,12 @@ struct FriendGamesView: View {
         }
         .navigationTitle("Play with friends")
         .task { await load() }
-        .onReceive(PushManager.shared.$pendingGameId) { _ in openPendingGame() }
+        .onReceive(PushManager.shared.$pendingGameId) { newValue in
+            // @Published emits in willSet, so the stored value is still the
+            // old one here — hop to the next runloop turn before reading it.
+            guard newValue != nil else { return }
+            DispatchQueue.main.async { openPendingGame() }
+        }
         .sheet(item: $activeGame) { game in
             FriendGamePlayView(game: game, pack: pack, onDone: { Task { await load() } })
         }
@@ -249,11 +270,17 @@ struct FriendGamesView: View {
         claimedXP = await FriendGamesAPI.claimRewards(childId: childId)
         do {
             friends = try await FriendGamesAPI.friends(childId: childId)
+            // Drop a stale selection (friend left / was kicked).
+            if !selectedFriendId.isEmpty,
+               !(friends?.members ?? []).contains(where: { !$0.isMe && $0.childId == selectedFriendId }) {
+                selectedFriendId = ""
+            }
             if selectedFriendId.isEmpty {
                 selectedFriendId = (friends?.members ?? []).first(where: { !$0.isMe })?.childId ?? ""
             }
-            // A free account defaults to a free game, like the website.
-            if !PremiumManager.shared.isUnlocked {
+            // A free account defaults to a free game, like the website — but
+            // only when the current pick is locked (don't clobber balloon/memory).
+            if !FriendGamesAPI.canPlay(selectedGame, isUnlocked: PremiumManager.shared.isUnlocked) {
                 selectedGame = .quiz
             }
             games = try await FriendGamesAPI.games(childId: childId)
@@ -292,6 +319,7 @@ struct FriendGamesView: View {
 private struct FriendGameRow: View {
     let game: FriendGame
     let pack: ContentPack?
+    let isUnlocked: Bool
     let onOpen: () -> Void
 
     var body: some View {
@@ -312,7 +340,7 @@ private struct FriendGameRow: View {
             if game.status == "active" {
                 if let gameID = game.gameID, gameID.isPlayableInApp {
                     let playable = game.kind == .board ? true : (game.iPlayed != true)
-                    let tierLocked = !FriendGamesAPI.canPlay(gameID, isUnlocked: PremiumManager.shared.isUnlocked)
+                    let tierLocked = !FriendGamesAPI.canPlay(gameID, isUnlocked: isUnlocked)
                     if tierLocked {
                         Text("🔒 Premium").font(.caption).foregroundStyle(.secondary)
                     } else if playable {
@@ -323,7 +351,7 @@ private struct FriendGameRow: View {
                 } else {
                     Text("Play on gharlearn.com").font(.caption).foregroundStyle(.secondary)
                 }
-            } else if let gameID = game.gameID, gameID.isPlayableInApp, FriendGamesAPI.canPlay(gameID, isUnlocked: PremiumManager.shared.isUnlocked) {
+            } else if let gameID = game.gameID, gameID.isPlayableInApp, FriendGamesAPI.canPlay(gameID, isUnlocked: isUnlocked) {
                 Button("Rematch") { onOpen() }
                     .buttonStyle(.bordered)
             }

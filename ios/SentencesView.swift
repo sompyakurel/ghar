@@ -337,6 +337,7 @@ struct SentencesView: View {
     private func dealQuestion() {
         picked = nil
         wrongPicks = []
+        guard !questions.isEmpty, order.indices.contains(index) else { return }
         let q = current
         let pool = q.pattern.ids.compactMap { byID[$0] }.filter { $0.id != q.pictureWord.id }
         let distractors = Array(pool.shuffled().prefix(2))
@@ -604,9 +605,10 @@ struct SentencesEntryCard: View {
 /// plays even with the silent switch on (uses the playback audio session).
 private enum CorrectDing {
     private static var engine: AVAudioEngine?
+    private static let queue = DispatchQueue(label: "ghar.correctding", qos: .userInitiated)
 
     static func play() {
-        DispatchQueue.global(qos: .userInitiated).async {
+        queue.async {
             do {
                 try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
                 try AVAudioSession.sharedInstance().setActive(true)
@@ -617,6 +619,7 @@ private enum CorrectDing {
 
     private static func playEngineSound() {
         let engine = AVAudioEngine()
+        self.engine?.stop()
         self.engine = engine
 
         let sampleRate = 44_100.0
@@ -642,9 +645,9 @@ private enum CorrectDing {
         engine.connect(player, to: engine.mainMixerNode, format: format)
         do { try engine.start() } catch { return }
         player.scheduleBuffer(buffer) {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            queue.asyncAfter(deadline: .now() + 0.1) {
                 engine.stop()
-                CorrectDing.engine = nil
+                if CorrectDing.engine === engine { CorrectDing.engine = nil }
             }
         }
         player.play()

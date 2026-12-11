@@ -344,10 +344,37 @@ private enum OnDeviceNepaliRecognizer {
         "hh_tv", "hh_laptop", "hh_phone", "kitab", "myghar_tasbir"
     ]
 
+    /// Map the current UI orientation to the rear camera pixel-buffer orientation
+    /// so Face Pause and SigLIP 2 work accurately in portrait AND landscape.
+    @MainActor
+    static func currentRearCameraOrientation() -> CGImagePropertyOrientation {
+        let iface = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })?
+            .interfaceOrientation ?? .portrait
+        switch iface {
+        case .landscapeLeft: return .down
+        case .landscapeRight: return .up
+        case .portraitUpsideDown: return .left
+        default: return .right
+        }
+    }
+
+    /// Synchronously detach a CGImage from ARKit's CVPixelBuffer so the
+    /// underlying ARFrame is never retained across async hops (preventing
+    /// ARKit frame-pool starvation / camera freezes).
+    static func copyOrientedImage(
+        from pixelBuffer: CVPixelBuffer,
+        orientation: CGImagePropertyOrientation
+    ) -> CGImage? {
+        let oriented = CIImage(cvPixelBuffer: pixelBuffer).oriented(orientation)
+        return ciContext.createCGImage(oriented, from: oriented.extent)
+    }
+
     /// Quick live preview hint (called ~2x/sec on camera feed so the kid sees
     /// when Bhunte has locked onto an object before tapping).
-    static func quickPreviewLabel(pixelBuffer: CVPixelBuffer) async -> String? {
-        let img = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
+    static func quickPreviewLabel(cgImage: CGImage) async -> String? {
+        let img = CIImage(cgImage: cgImage)
         return await withCheckedContinuation { cont in
             workQueue.async {
                 cont.resume(returning: runQuickPreviewSync(fullImage: img))
@@ -356,12 +383,11 @@ private enum OnDeviceNepaliRecognizer {
     }
 
     static func analyze(
-        pixelBuffer: CVPixelBuffer,
+        cgImage: CGImage,
         mode: HouseHuntMode,
         target: HouseHuntWord?
     ) async -> OnDeviceOutcome {
-        // Capture CIImage before hopping queues so CVPixelBuffer isn't shared unsafely.
-        let img = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
+        let img = CIImage(cgImage: cgImage)
         return await withCheckedContinuation { continuation in
             workQueue.async {
                 let result = runSync(fullImage: img, mode: mode, target: target)
@@ -372,6 +398,11 @@ private enum OnDeviceNepaliRecognizer {
 
     private static func runQuickPreviewSync(fullImage: CIImage) -> String? {
         guard let scores = scoreImage(fullImage, cropFraction: 0.78) else { return nil }
+        if scores.bestBgID == "_bg_person",
+           scores.bestBgScore >= 0.085,
+           scores.bestBgScore >= (scores.bestObject?.score ?? 0) {
+            return "🙈 Point at an object"
+        }
         guard let bestObj = scores.bestObject else { return nil }
         if bestObj.score >= 0.076 && bestObj.score >= scores.bestBgScore + 0.010,
            let word = closedHouseVocabByID[bestObj.id] {
@@ -839,6 +870,11 @@ final class ARFloorController: NSObject, ObservableObject, ARSessionDelegate {
     private var lastAutoPlaceAttempt: TimeInterval = 0
     private var lastLivePeek: TimeInterval = 0
     private var livePeekInFlight = false
+    private let previewLock = NSLock()
+    private nonisolated(unsafe) var previewOrientation: CGImagePropertyOrientation = .right
+    private nonisolated(unsafe) var lastPreviewDispatch: TimeInterval = 0
+    private nonisolated(unsafe) var previewBusy = false
+    private nonisolated(unsafe) var lastUIUpdate: TimeInterval = 0
 
     func attach(_ view: ARSCNView) {
         sceneView = view
@@ -855,8 +891,13 @@ final class ARFloorController: NSObject, ObservableObject, ARSessionDelegate {
         sceneView?.session.pause()
     }
 
-    func currentPixelBuffer() -> CVPixelBuffer? {
-        sceneView?.session.currentFrame?.capturedImage
+    func currentDetachedImage() -> CGImage? {
+        guard let buf = sceneView?.session.currentFrame?.capturedImage else { return nil }
+        let orient = OnDeviceNepaliRecognizer.currentRearCameraOrientation()
+        previewLock.lock()
+        previewOrientation = orient
+        previewLock.unlock()
+        return OnDeviceNepaliRecognizer.copyOrientedImage(from: buf, orientation: orient)
     }
 
     func moveBhunte(to screenPoint: CGPoint, onWalkChange: @escaping (Bool) -> Void) {
@@ -882,59 +923,96 @@ final class ARFloorController: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        // Extract lightweight value types synchronously so ARFrame / CVPixelBuffer
+        // is NEVER retained across async hops (avoiding ARKit frame-pool stalls).
+        let now = frame.timestamp
+        let isLimited: Bool
+        switch frame.camera.trackingState {
+        case .normal: isLimited = false
+        default: isLimited = true
+        }
+        let camCol = frame.camera.transform.columns.3
+        let camPos = SIMD3<Float>(camCol.x, camCol.y, camCol.z)
+
+        // Throttle live preview copy (~2x/sec) and detach CGImage synchronously
+        // while ARFrame is still on the delegate stack.
+        var detachedPreview: CGImage? = nil
+        var shouldRunUI = false
+        previewLock.lock()
+        let orient = previewOrientation
+        if !previewBusy && (now - lastPreviewDispatch) > 0.45 {
+            previewBusy = true
+            lastPreviewDispatch = now
+            detachedPreview = OnDeviceNepaliRecognizer.copyOrientedImage(from: frame.capturedImage, orientation: orient)
+            if detachedPreview == nil { previewBusy = false }
+        }
+        if (now - lastUIUpdate) >= (1.0 / 20.0) {
+            lastUIUpdate = now
+            shouldRunUI = true
+        }
+        previewLock.unlock()
+
+        if let cg = detachedPreview {
+            Task { [weak self] in
+                let hint = await OnDeviceNepaliRecognizer.quickPreviewLabel(cgImage: cg)
+                await MainActor.run {
+                    guard let self else { return }
+                    if self.liveHint != hint { self.liveHint = hint }
+                    self.previewLock.lock()
+                    self.previewBusy = false
+                    self.previewLock.unlock()
+                }
+            }
+        }
+
+        guard shouldRunUI else { return }
+
         Task { @MainActor [weak self] in
             guard let self, let view = self.sceneView else { return }
             let bounds = view.bounds
             guard bounds.width > 0, bounds.height > 0 else { return }
 
-            switch frame.camera.trackingState {
-            case .normal: self.trackingLimited = false
-            default: self.trackingLimited = true
-            }
+            let curOrient = OnDeviceNepaliRecognizer.currentRearCameraOrientation()
+            self.previewLock.lock()
+            self.previewOrientation = curOrient
+            self.previewLock.unlock()
 
-            let now = frame.timestamp
-
-            // Gentle live CoreML preview (~2x/sec) so the kid sees when Bhunte
-            // has locked onto an object (e.g. "💻 Laptop") before tapping!
-            if !self.livePeekInFlight && (now - self.lastLivePeek) > 0.45 {
-                self.livePeekInFlight = true
-                self.lastLivePeek = now
-                let buf = frame.capturedImage
-                Task { [weak self] in
-                    let hint = await OnDeviceNepaliRecognizer.quickPreviewLabel(pixelBuffer: buf)
-                    await MainActor.run {
-                        self?.liveHint = hint
-                        self?.livePeekInFlight = false
-                    }
-                }
+            if self.trackingLimited != isLimited {
+                self.trackingLimited = isLimited
             }
 
             if self.anchorPosition == nil && (now - self.lastAutoPlaceAttempt) > 0.35 {
                 self.lastAutoPlaceAttempt = now
                 let probe = CGPoint(x: bounds.midX, y: bounds.height * 0.68)
                 if let query = view.raycastQuery(from: probe, allowing: .estimatedPlane, alignment: .horizontal),
-                   let hit = session.raycast(query).first {
+                   let hit = view.session.raycast(query).first {
                     let col = hit.worldTransform.columns.3
                     self.anchorPosition = SIMD3<Float>(col.x, col.y, col.z)
-                    self.floorDetected = true
+                    if !self.floorDetected { self.floorDetected = true }
                 }
             }
 
             guard let pos = self.anchorPosition else { return }
             let projected = view.projectPoint(SCNVector3(pos.x, pos.y, pos.z))
             guard projected.z < 1.0, projected.z > 0 else {
-                self.bhuntePoint = nil
+                if self.bhuntePoint != nil { self.bhuntePoint = nil }
                 return
             }
-            let camCol = frame.camera.transform.columns.3
-            let camPos = SIMD3<Float>(camCol.x, camCol.y, camCol.z)
             let dist = max(0.55, simd_distance(camPos, pos))
             let computedScale = CGFloat(min(max(1.35 / dist, 0.68), 1.38))
             let pt = CGPoint(x: CGFloat(projected.x), y: CGFloat(projected.y))
             if pt.x > -80 && pt.x < bounds.width + 80 && pt.y > 80 && pt.y < bounds.height + 60 {
-                self.bhuntePoint = pt
-                self.bhunteScale = computedScale
-            } else {
+                if let prev = self.bhuntePoint {
+                    if hypot(prev.x - pt.x, prev.y - pt.y) > 1.5 {
+                        self.bhuntePoint = pt
+                    }
+                } else {
+                    self.bhuntePoint = pt
+                }
+                if abs(self.bhunteScale - computedScale) > 0.015 {
+                    self.bhunteScale = computedScale
+                }
+            } else if self.bhuntePoint != nil {
                 self.bhuntePoint = nil
             }
         }
@@ -1027,9 +1105,11 @@ struct HouseHuntView: View {
 
     @StateObject private var ar = ARFloorController()
     @StateObject private var huntBhunte = BhunteRiveDriver()
+    @StateObject private var rewardBhunte = BhunteRiveDriver()
 
     @State private var mode: HouseHuntMode = .identify
     @State private var selectedPack: HouseHuntPack = .starter
+    @AppStorage("ghar.househunt.randomTargets") private var randomTargetsData = Data()
     @State private var randomTargetIDs: [String] = []
     @State private var packFoundBump = 0
     @State private var huntIndex = 0
@@ -1050,10 +1130,21 @@ struct HouseHuntView: View {
 
     private var activeTargets: [HouseHuntWord] {
         if selectedPack == .random {
-            let ids = randomTargetIDs.isEmpty ? Self.makeRandomTargetIDs() : randomTargetIDs
+            let saved = (try? JSONDecoder().decode([String].self, from: randomTargetsData)) ?? []
+            let ids = !randomTargetIDs.isEmpty ? randomTargetIDs : (!saved.isEmpty ? saved : Self.makeRandomTargetIDs())
             return ids.compactMap { closedHouseVocabByID[$0] }
         }
         return selectedPack.fixedTargetIDs.compactMap { closedHouseVocabByID[$0] }
+    }
+
+    private func persistRandomTargetIDs(_ ids: [String]) {
+        randomTargetIDs = ids
+        randomTargetsData = (try? JSONEncoder().encode(ids)) ?? Data()
+    }
+
+    private var activeFoundCount: Int {
+        let valid = Set(activeTargets.map(\.id))
+        return foundIDs.intersection(valid).count
     }
 
     private static func makeRandomTargetIDs() -> [String] {
@@ -1097,7 +1188,7 @@ struct HouseHuntView: View {
         return max(Self.dailyFreeScanLimit - used, 0)
     }
 
-    private func consumeLiveScanAllowance() -> Bool {
+    private func hasLiveScanAllowance() -> Bool {
         if isUnlocked { return true }
         let today = SoloGameRewards.todayEastern
         if freeScansDate != today {
@@ -1108,8 +1199,17 @@ struct HouseHuntView: View {
             showingPaywall = true
             return false
         }
-        freeScansUsed += 1
         return true
+    }
+
+    private func recordLiveScanUsed() {
+        guard !isUnlocked else { return }
+        let today = SoloGameRewards.todayEastern
+        if freeScansDate != today {
+            freeScansDate = today
+            freeScansUsed = 0
+        }
+        freeScansUsed += 1
     }
 
     private var currentTarget: HouseHuntWord {
@@ -1217,7 +1317,7 @@ struct HouseHuntView: View {
                             .offset(y: -30)
                     }
                 }
-                .position(x: geo.size.width / 2, y: geo.size.height * 0.40)
+                .position(x: geo.size.width / 2, y: geo.size.height * 0.50)
                 .allowsHitTesting(false)
 
                 // Floor-pinned (or docked) live 3D Rive Bhunte
@@ -1492,7 +1592,7 @@ struct HouseHuntView: View {
             HStack(spacing: 12) {
                 Text(t.emoji).font(.system(size: 32))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Find: \(t.english) (\(foundIDs.count)/\(targets.count))")
+                    Text("Find: \(t.english) (\(activeFoundCount)/\(targets.count))")
                         .font(.subheadline.weight(.heavy))
                     Text("\(t.devanagari) (\(t.romanized))")
                         .font(.caption.weight(.bold))
@@ -1527,8 +1627,13 @@ struct HouseHuntView: View {
 
     private func selectPack(_ pack: HouseHuntPack) {
         selectedPack = pack
-        if pack == .random && randomTargetIDs.isEmpty {
-            randomTargetIDs = Self.makeRandomTargetIDs()
+        if pack == .random {
+            let saved = (try? JSONDecoder().decode([String].self, from: randomTargetsData)) ?? []
+            if !saved.isEmpty {
+                randomTargetIDs = saved
+            } else if randomTargetIDs.isEmpty {
+                persistRandomTargetIDs(Self.makeRandomTargetIDs())
+            }
         }
         outcome = nil
         huntIndex = 0
@@ -1796,8 +1901,8 @@ struct HouseHuntView: View {
 
     private func analyzeCurrentFrame() {
         guard !isAnalyzing else { return }
-        guard consumeLiveScanAllowance() else { return }
-        guard let buffer = ar.currentPixelBuffer() else {
+        guard hasLiveScanAllowance() else { return }
+        guard let cgImage = ar.currentDetachedImage() else {
             withAnimation { outcome = .lowLight }
             return
         }
@@ -1810,16 +1915,24 @@ struct HouseHuntView: View {
 
         Task {
             let result = await OnDeviceNepaliRecognizer.analyze(
-                pixelBuffer: buffer,
+                cgImage: cgImage,
                 mode: activeMode,
                 target: target
             )
             await MainActor.run {
                 self.isAnalyzing = false
+                // Only burn a daily free scan on real object/unknown classifications
+                // — never on camera warm-up, low light, or Person Pause.
+                switch result {
+                case .lowLight, .personPaused:
+                    break
+                case .recognized, .unknown:
+                    self.recordLiveScanUsed()
+                }
                 withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                     self.outcome = result
                 }
-                self.celebrateIfNeeded(result, mode: activeMode, target: target)
+                self.celebrateIfNeeded(result, mode: activeMode, target: target, isDemo: false)
             }
         }
     }
@@ -1869,23 +1982,40 @@ struct HouseHuntView: View {
         withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
             outcome = result
         }
-        celebrateIfNeeded(result, mode: mode, target: mode == .hunt ? currentTarget : nil)
+        celebrateIfNeeded(result, mode: mode, target: mode == .hunt ? currentTarget : nil, isDemo: true)
     }
 
-    private func celebrateIfNeeded(_ result: OnDeviceOutcome, mode: HouseHuntMode, target: HouseHuntWord?) {
+    private func celebrateIfNeeded(_ result: OnDeviceOutcome, mode: HouseHuntMode, target: HouseHuntWord?, isDemo: Bool) {
         guard case let .recognized(word, matchedTarget, _, _) = result else { return }
+        speakWord(word)
+        if isDemo {
+            huntBhunte.celebrate()
+            if mode == .hunt && matchedTarget {
+                DogBark.play()
+                showConfetti = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { showConfetti = false }
+                showXP("Demo match! 🎉")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                    let list = self.activeTargets
+                    self.huntIndex = (self.huntIndex + 1) % max(list.count, 1)
+                }
+            } else if mode == .identify {
+                showXP("Demo preview ✨")
+            }
+            return
+        }
         let wasNewDiscovery = !discoveredIDs.contains(word.id)
         recordDiscovery(word.id)
-        speakWord(word)
         if mode == .hunt && matchedTarget {
             huntBhunte.celebrate()
             DogBark.play()
             showConfetti = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { showConfetti = false }
             var newlyCompletedAll = false
-            let totalTargets = activeTargets.count
+            let validIDs = Set(activeTargets.map(\.id))
+            let totalTargets = validIDs.count
             if let t = target {
-                var ids = foundIDs
+                var ids = foundIDs.intersection(validIDs)
                 let wasIncomplete = ids.count < totalTargets
                 ids.insert(t.id)
                 saveFoundIDs(ids)
@@ -1917,9 +2047,16 @@ struct HouseHuntView: View {
         completedHunts += 1
         trophyUnlocked = true
         totalXP += 100
+        // Advance bonesSyncedXP alongside the +100 XP bonus so MyGharView.syncBones()
+        // doesn't double-award an extra +100 bones on top of the explicit +20 bone bonus.
+        let d = UserDefaults.standard
+        if d.bool(forKey: "ghar.dog.bonesInit") {
+            d.set(d.integer(forKey: "ghar.dog.bonesSyncedXP") + 100, forKey: "ghar.dog.bonesSyncedXP")
+        }
         dogBones += 20
         lastWin = "🏆 \(selectedPack.nepaliName) Complete (10/10)!"
         LeaderboardSync.shared.syncSoon()
+        Task { await SyncEngine.shared.syncNow() }
         WinFanfare.play()
         showConfetti = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
@@ -1932,7 +2069,7 @@ struct HouseHuntView: View {
     private func resetHuntForNewRound() {
         saveFoundIDs([])
         if selectedPack == .random {
-            randomTargetIDs = Self.makeRandomTargetIDs()
+            persistRandomTargetIDs(Self.makeRandomTargetIDs())
         }
         huntIndex = 0
         outcome = nil
@@ -1955,7 +2092,7 @@ struct HouseHuntView: View {
                         }
                     }
                     .frame(width: 82, height: 82)
-                    RiveBhunteView(stage: dogStage, driver: huntBhunte, autoCelebrateOnAppear: true, onTap: { DogBark.play() })
+                    RiveBhunteView(stage: dogStage, driver: rewardBhunte, autoCelebrateOnAppear: true, onTap: { DogBark.play() })
                         .frame(width: 118, height: 118)
                 }
                 VStack(spacing: 4) {

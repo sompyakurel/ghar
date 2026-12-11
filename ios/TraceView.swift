@@ -188,6 +188,10 @@ struct TraceView: View {
 
     /// The payoff: the real full-color worksheet picture, revealed like magic.
     private var colorReveal: some View {
+        ScrollView { colorRevealContent }
+    }
+
+    private var colorRevealContent: some View {
         VStack(spacing: 12) {
             if let imagePath = word.traceImage ?? word.image {
                 AsyncImage(url: URL(string: GharAPI.baseURLString + imagePath)) { phase in
@@ -419,6 +423,7 @@ struct GiftBoxView: View {
 
     var body: some View {
         NavigationStack {
+            ScrollView {
             VStack(spacing: 24) {
                 Text("You finished the whole section!")
                     .font(.title2).bold()
@@ -487,9 +492,9 @@ struct GiftBoxView: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
                 }
-                Spacer()
             }
             .padding()
+            }
             .navigationTitle("Lucky Gift 🎁")
             .navigationBarTitleDisplayMode(.inline)
             .overlay {

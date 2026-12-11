@@ -66,8 +66,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         if let gameId = info["game_id"] as? String, !gameId.isEmpty {
             let childId = info["child_id"] as? String
             await MainActor.run {
-                PushManager.shared.pendingGameId = gameId
                 PushManager.shared.pendingChildId = childId
+                PushManager.shared.pendingGameId = gameId
             }
         }
     }

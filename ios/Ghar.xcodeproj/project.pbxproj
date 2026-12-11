@@ -64,6 +64,7 @@
 		F9F9F9F9F9F9F9F9F9F9F902 /* GharWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9F9F9F9F9F9F9F9F9F9F901 /* GharWidget.swift */; };
 		F9F9F9F9F9F9F9F9F9F9F903 /* WidgetSharedStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8F8F8F8F8F8F8F8F8F8F807 /* WidgetSharedStore.swift */; };
 		F9F9F9F9F9F9F9F9F9F9F905 /* GharWidgetExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F9F9F9F9F9F9F9F9F9F9F904 /* GharWidgetExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		F9F9F9F9F9F9F9F9F9F9F909 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = F9F9F9F9F9F9F9F9F9F9F908 /* PrivacyInfo.xcprivacy */; };
 		F3F0633BD0F045548DB90528 /* BalloonPopView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33F5CC9FB47F4C04B9D98ADD /* BalloonPopView.swift */; };
 		F5F5F5F5F5F5F5F5F5F5F502 /* RiveBhunteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5F5F5F5F5F5F5F5F5F5F501 /* RiveBhunteView.swift */; };
 		FA000000000000000000000A /* RiveSugaView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA0000000000000000000009 /* RiveSugaView.swift */; };
@@ -138,6 +139,7 @@
 		F9F9F9F9F9F9F9F9F9F9F904 /* GharWidgetExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = GharWidgetExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		F9F9F9F9F9F9F9F9F9F9F906 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = GharWidget/Info.plist; sourceTree = "<group>"; };
 		F9F9F9F9F9F9F9F9F9F9F907 /* GharWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = GharWidget/GharWidget.entitlements; sourceTree = "<group>"; };
+		F9F9F9F9F9F9F9F9F9F9F908 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = GharWidget/PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		F5F5F5F5F5F5F5F5F5F5F501 /* RiveBhunteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RiveBhunteView.swift; sourceTree = "<group>"; };
 		FA0000000000000000000009 /* RiveSugaView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RiveSugaView.swift; sourceTree = "<group>"; };
 		F5F5F5F5F5F5F5F5F5F5F503 /* bhunte.riv */ = {isa = PBXFileReference; lastKnownFileType = file; path = bhunte.riv; sourceTree = "<group>"; };
@@ -221,6 +223,7 @@
 				F9F9F9F9F9F9F9F9F9F9F901 /* GharWidget.swift */,
 				F9F9F9F9F9F9F9F9F9F9F906 /* Info.plist */,
 				F9F9F9F9F9F9F9F9F9F9F907 /* GharWidget.entitlements */,
+				F9F9F9F9F9F9F9F9F9F9F908 /* PrivacyInfo.xcprivacy */,
 				C1C1C1C1C1C1C1C1C1C1C101 /* ChessEngine.swift */,
 				C2C2C2C2C2C2C2C2C2C2C201 /* FriendGamesAPI.swift */,
 				C3C3C3C3C3C3C3C3C3C3C301 /* FriendGamesView.swift */,
@@ -318,6 +321,7 @@
 			buildPhases = (
 				F9F9F9F9F9F9F9F9F9F9F921 /* Sources */,
 				F9F9F9F9F9F9F9F9F9F9F922 /* Frameworks */,
+				F9F9F9F9F9F9F9F9F9F9F923 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -375,6 +379,14 @@
 				F6F6F6F6F6F6F6F6F6F6F602 /* PrivacyInfo.xcprivacy in Resources */,
 				FA0000000000000000000006 /* house_hunt_siglip2.json in Resources */,
 				FA0000000000000000000008 /* house_hunt_siglip2.bin in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F9F9F9F9F9F9F9F9F9F9F923 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F9F9F9F9F9F9F9F9F9F9F909 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -584,10 +596,11 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = Ghar.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 22;
+				CURRENT_PROJECT_VERSION = 23;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = Ghar;
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.education";
 				INFOPLIST_KEY_NSCameraUsageDescription = "Ghar uses the camera only when you tap in Bhunte's House Hunt to recognize everyday objects and colors in Nepali. All recognition runs 100% on-device; no photos or videos are ever saved or sent off your iPhone.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Record your voice for mission proof, and to practice saying Nepali words out loud. Audio never leaves this iPhone.";
@@ -600,7 +613,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.2;
+				MARKETING_VERSION = 1.2.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.sompyakurel.Ghar;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -617,10 +630,11 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = Ghar.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 22;
+				CURRENT_PROJECT_VERSION = 23;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = Ghar;
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.education";
 				INFOPLIST_KEY_NSCameraUsageDescription = "Ghar uses the camera only when you tap in Bhunte's House Hunt to recognize everyday objects and colors in Nepali. All recognition runs 100% on-device; no photos or videos are ever saved or sent off your iPhone.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Record your voice for mission proof, and to practice saying Nepali words out loud. Audio never leaves this iPhone.";
@@ -633,7 +647,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.2;
+				MARKETING_VERSION = 1.2.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.sompyakurel.Ghar;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -649,7 +663,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = GharWidget/GharWidget.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 22;
+				CURRENT_PROJECT_VERSION = 23;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = GharWidget/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -658,7 +672,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.2;
+				MARKETING_VERSION = 1.2.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.sompyakurel.Ghar.GharWidget;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -675,7 +689,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = GharWidget/GharWidget.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 22;
+				CURRENT_PROJECT_VERSION = 23;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = GharWidget/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -684,7 +698,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.2;
+				MARKETING_VERSION = 1.2.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.sompyakurel.Ghar.GharWidget;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;

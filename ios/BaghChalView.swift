@@ -294,7 +294,7 @@ struct BaghChalView: View {
     // Adaptive music: synthesized in-app (no audio files), intensity
     // follows the danger — see BaghChalMusic below.
     @StateObject private var music = BaghChalMusic()
-    @StateObject private var sharePlay = BaghChalSharePlayManager()
+    @ObservedObject private var sharePlay = BaghChalSharePlayManager.shared
     @State private var musicMuted = false
     // Mode + fairness: pass-and-play 2-player. Hints: 3 free per
     // game, then 5 XP each — help is there, but thinking is cheaper.
@@ -302,6 +302,7 @@ struct BaghChalView: View {
     @State private var hintsLeft = 3
     @State private var hintDenied = false
     @StateObject private var narrator = RulesNarrator()
+    @Environment(\.scenePhase) private var scenePhase
 
     private let maxPaidPerDay = 3
 
@@ -338,11 +339,76 @@ struct BaghChalView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { narrator.stop(); music.stop(); dismiss() }
+                    Button("Close") { gameGeneration += 1; narrator.stop(); music.stop(); dismiss() }
                 }
             }
-            .onDisappear { narrator.stop(); music.stop() }
+            .onAppear { wireSharePlay() }
+            .onDisappear {
+                narrator.stop(); music.stop()
+                gameGeneration += 1
+                tigerThinking = false
+                passNotice = false
+                sharePlay.teardown()
+            }
+            .onChange(of: scenePhase) { _, p in
+                if p == .background { music.stop() }
+            }
         }
+    }
+
+    /// SharePlay listeners live on the NavigationStack so an invite is
+    /// picked up even while the player is still on the ready screen.
+    private func wireSharePlay() {
+        sharePlay.isGameVisible = true
+        sharePlay.onRemoteMessage = { msg in
+            if msg.kind == "reset" {
+                twoPlayer = true
+                startGame(broadcast: false)
+                return
+            }
+            // First message on a fresh join: start a SharePlay board and
+            // cancel any in-flight AI / pass timers so nothing moves unbroadcast.
+            if phase != .playing {
+                twoPlayer = true
+                startGame(broadcast: false)
+            }
+            twoPlayer = true
+            gameGeneration += 1
+            tigerThinking = false
+            passNotice = false
+            if msg.kind == "place" {
+                let pt = BaghPoint(r: msg.r1, c: msg.c1)
+                if engine.goatTurn, engine.goatsInHand > 0, engine.board[pt] == .empty {
+                    engine.placeGoat(pt)
+                    afterGoatTurn()
+                }
+            } else if msg.kind == "move" {
+                let src = BaghPoint(r: msg.r1, c: msg.c1)
+                let dst = BaghPoint(r: msg.r2, c: msg.c2)
+                // Goats squeezed with no move pass implicitly on both phones;
+                // apply it before interpreting an incoming tiger move.
+                if engine.goatTurn, engine.goatsInHand == 0, engine.goatMoves().isEmpty {
+                    engine.passGoats()
+                    passNotice = false
+                }
+                if engine.goatTurn {
+                    // Only legal goat moves — never let a tiger coordinate
+                    // be treated as a goat move.
+                    if engine.goatsInHand == 0,
+                       engine.goatMoves().contains(where: { $0.src == src && $0.dst == dst }) {
+                        engine.moveGoat(BaghGoatMove(src: src, dst: dst))
+                        selected = nil; dests = []
+                        afterGoatTurn()
+                    }
+                } else if let m = engine.tigerMoves().first(where: { $0.src == src && $0.dst == dst }) {
+                    engine.moveTiger(m)
+                    selected = nil; dests = []
+                    music.setLevel(currentLevel())
+                    if !checkDone() { afterTigerTurn() }
+                }
+            }
+        }
+        sharePlay.listen()
     }
 
     // MARK: Screens
@@ -470,37 +536,6 @@ struct BaghChalView: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
-        .onAppear {
-            sharePlay.onRemoteMessage = { msg in
-                twoPlayer = true
-                if msg.kind == "reset" {
-                    startGame(broadcast: false)
-                } else if msg.kind == "place" {
-                    let pt = BaghPoint(r: msg.r1, c: msg.c1)
-                    if engine.goatTurn, engine.goatsInHand > 0, engine.board[pt] == .empty {
-                        engine.placeGoat(pt)
-                        afterGoatTurn()
-                    }
-                } else if msg.kind == "move" {
-                    let src = BaghPoint(r: msg.r1, c: msg.c1)
-                    let dst = BaghPoint(r: msg.r2, c: msg.c2)
-                    if engine.goatTurn {
-                        engine.moveGoat(BaghGoatMove(src: src, dst: dst))
-                        selected = nil; dests = []
-                        afterGoatTurn()
-                    } else if let m = engine.tigerMoves().first(where: { $0.src == src && $0.dst == dst }) {
-                        engine.moveTiger(m)
-                        selected = nil; dests = []
-                        music.setLevel(currentLevel())
-                        if !checkDone() { afterTigerTurn() }
-                    }
-                }
-            }
-            sharePlay.listen()
-        }
-        .onDisappear {
-            sharePlay.teardown()
-        }
         .onChange(of: engine.captured) { oldVal, newVal in
             if newVal > oldVal && !musicMuted {
                 GameVoice.play(clip: "bagh_khayo", nepali: "बाघले खायो", romanized: "bagh le khayo")
@@ -695,6 +730,10 @@ struct BaghChalView: View {
                 if sharePlay.isConnected {
                     sharePlay.leave()
                 } else {
+                    // Cancel any in-flight AI turn before the board goes live.
+                    gameGeneration += 1
+                    tigerThinking = false
+                    passNotice = false
                     twoPlayer = true
                     sharePlay.startSharePlay()
                 }

@@ -20,8 +20,10 @@ struct GharWidgetProvider: TimelineProvider {
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<GharWidgetEntry>) -> Void) {
         let now = Date()
-        let entry = GharWidgetEntry(date: now, snapshot: WidgetSharedStore.load())
-        let nextRefresh = Calendar.current.date(byAdding: .hour, value: 4, to: now) ?? now.addingTimeInterval(14400)
+        let entry = GharWidgetEntry(date: now, snapshot: WidgetSharedStore.load(for: now))
+        let fourHours = Calendar.current.date(byAdding: .hour, value: 4, to: now) ?? now.addingTimeInterval(14400)
+        let midnightET = WidgetSharedStore.nextEasternMidnight(after: now)
+        let nextRefresh = min(fourHours, midnightET.addingTimeInterval(60))
         completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
     }
 }

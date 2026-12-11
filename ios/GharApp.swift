@@ -24,6 +24,15 @@ struct GharApp: App {
             let session = AVAudioSession.sharedInstance()
             try? session.setCategory(.playback, mode: .default)
             try? session.setActive(true)
+            // Privacy hygiene: purge any temp voice files left behind if the
+            // app was terminated mid-recording in Talk to Suga / Suga Mimic.
+            let tmp = FileManager.default.temporaryDirectory
+            if let items = try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) {
+                for url in items where url.lastPathComponent.hasPrefix("speakcheck_")
+                    || url.lastPathComponent.hasPrefix("suga-mimic-") {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
         }
     }
 
@@ -33,6 +42,9 @@ struct GharApp: App {
                 .environmentObject(auth)
                 .environmentObject(sync)
                 .task {
+                    // FaceTime Join can launch the app straight into a
+                    // SharePlay session, so listen before anything else.
+                    SharePlayRouter.shared.start()
                     // If a session token is stored, validate it and
                     // restore the parent — otherwise the app opens
                     // signed out, exactly as before accounts existed.
@@ -90,7 +102,10 @@ struct GharApp: App {
                         Task { await PushManager.shared.defaultStreakRemindersIfAllowed() }
                     }
                     if phase == .active {
-                        Task { await sync.syncNow() }
+                        Task {
+                            await sync.syncNow()
+                            await PremiumManager.shared.claimAppleUnlock()
+                        }
                     } else if phase == .background {
                         WidgetSharedStore.syncFromApp()
                         var bgTaskID: UIBackgroundTaskIdentifier = .invalid
