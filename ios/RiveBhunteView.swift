@@ -4,27 +4,28 @@ import RiveRuntime
 #endif
 
 /// A handle the parent keeps so it can fire Bhunte's Rive triggers
-/// from anywhere — unlock, trick learned, roaming. The Rive view
-/// wires these closures to its RiveViewModel when it appears.
+/// from anywhere — unlock, trick learned, roaming, sleep, feed.
+/// The Rive view wires these closures to its RiveViewModel when it appears.
 /// When Rive isn't in the build, the closures are harmless no-ops.
 final class BhunteRiveDriver: ObservableObject {
     var celebrate: () -> Void = {}
     var pet: () -> Void = {}
+    var eat: () -> Void = {}
     var setWalk: (Bool) -> Void = { _ in }
+    var setSleep: (Bool) -> Void = { _ in }
 }
 
-/// Bhunte the dog as a live Rive animation.
+/// Bhunte the dog as a live 3D skinned Rive animation.
 ///
 /// Loads the .riv for the dog's stage — puppy (0), bhunte/Young (1),
 /// grownup/Big (2+) — with the "Pet" state machine, triggers
-/// celebrate/pet, boolean walk. Same files and same state machine
-/// the website uses (assets/rive/*.riv, bhunte-rive.js).
+/// celebrate/pet/eat, booleans walk/sleep. Same 3D rigs and same state
+/// machine the website uses (assets/rive/*.riv, bhunte-rive.js).
 ///
 /// The Rive package is optional: when RiveRuntime isn't in the
-/// build (package not added yet), this falls back to the drawn
+/// build (package not added yet), this falls back to the 3D static
 /// SpriteDogView, so the dog never vanishes and the app still
-/// compiles. Add the Rive package (File → Add Package Dependencies →
-/// https://github.com/rive-app/rive-ios) and the live dog appears.
+/// compiles.
 ///
 /// The parent must key this view by stage — `.id(stage)` — so a
 /// level-up rebuilds it with the new .riv file (the RiveViewModel
@@ -32,11 +33,17 @@ final class BhunteRiveDriver: ObservableObject {
 struct RiveBhunteView: View {
     let stage: Int
     let driver: BhunteRiveDriver
+    var autoCelebrateOnAppear: Bool = false
     let onTap: (() -> Void)?
 
     var body: some View {
 #if canImport(RiveRuntime)
-        RiveBhunteInner(stage: stage, driver: driver, onTap: onTap)
+        RiveBhunteInner(
+            stage: stage,
+            driver: driver,
+            autoCelebrateOnAppear: autoCelebrateOnAppear,
+            onTap: onTap
+        )
 #else
         SpriteDogView(pose: .idle, stage: stage)
             .onTapGesture { onTap?() }
@@ -50,13 +57,20 @@ struct RiveBhunteView: View {
 private struct RiveBhunteInner: View {
     let stage: Int
     let driver: BhunteRiveDriver
+    let autoCelebrateOnAppear: Bool
     let onTap: (() -> Void)?
 
     @StateObject private var rive: RiveViewModel
 
-    init(stage: Int, driver: BhunteRiveDriver, onTap: (() -> Void)? = nil) {
+    init(
+        stage: Int,
+        driver: BhunteRiveDriver,
+        autoCelebrateOnAppear: Bool = false,
+        onTap: (() -> Void)? = nil
+    ) {
         self.stage = stage
         self.driver = driver
+        self.autoCelebrateOnAppear = autoCelebrateOnAppear
         self.onTap = onTap
         let file = Self.rivFileName(for: stage)
         _rive = StateObject(wrappedValue: RiveViewModel(fileName: file, stateMachineName: "Pet"))
@@ -71,10 +85,28 @@ private struct RiveBhunteInner: View {
     var body: some View {
         rive.view()
             .onAppear {
-                // Wire the parent's handle to this view model.
-                driver.pet = { rive.triggerInput("pet") }
-                driver.celebrate = { rive.triggerInput("celebrate") }
-                driver.setWalk = { on in rive.setInput("walk", value: on) }
+                let model = rive
+                // Resume if SwiftUI kept the RiveViewModel alive across a
+                // tab switch after onDisappear paused it.
+                model.play()
+                // Wire the parent's handle weakly so swapping/hiding Rive
+                // never retains old RiveViewModels.
+                driver.pet = { [weak model] in model?.triggerInput("pet") }
+                driver.celebrate = { [weak model] in model?.triggerInput("celebrate") }
+                driver.eat = { [weak model] in model?.triggerInput("eat") }
+                driver.setWalk = { [weak model] on in model?.setInput("walk", value: on) }
+                driver.setSleep = { [weak model] on in model?.setInput("sleep", value: on) }
+                if autoCelebrateOnAppear {
+                    model.triggerInput("celebrate")
+                }
+            }
+            .onDisappear {
+                rive.pause()
+                driver.pet = {}
+                driver.celebrate = {}
+                driver.eat = {}
+                driver.setWalk = { _ in }
+                driver.setSleep = { _ in }
             }
             .onTapGesture {
                 rive.triggerInput("pet")

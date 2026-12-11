@@ -86,7 +86,7 @@ struct SignInView: View {
                 Button("Continue", role: .destructive) { showingDeleteStep2 = true }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This deletes the whole parent account from Ghar's server — every learner, all progress, all sessions. Your $7.99 purchase stays with your Apple ID, so signing in again and restoring it brings the unlock back.")
+                Text("This deletes the whole parent account from Ghar's server — every learner, all progress, all sessions. Your Ghar Premium purchase stays with your Apple ID, so signing in again and restoring it brings the unlock back.")
             }
             .alert("Are you sure?", isPresented: $showingDeleteStep2) {
                 Button("Delete everything", role: .destructive) {
@@ -211,6 +211,7 @@ struct SignInView: View {
                     }
                 }
                 .foregroundStyle(.primary)
+                .disabled(sync.isSyncing)
             }
             if showingAddChild {
                 TextField("Learner's first name", text: $newChildName)
@@ -259,7 +260,7 @@ struct SignInView: View {
                 showingDeleteStep1 = true
             }
         } footer: {
-            Text("Deletes the account and all progress from Ghar's server, and wipes this device's progress too. The $7.99 purchase stays with your Apple ID.")
+            Text("Deletes the account and all progress from Ghar's server, and wipes this device's progress too. Your Ghar Premium purchase stays with your Apple ID.")
         }
     }
 

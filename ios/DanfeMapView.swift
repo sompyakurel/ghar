@@ -194,6 +194,24 @@ struct DanfeMapView: View {
     @State private var showingCompletion = false
     @State private var completionTreasure: String?
     @State private var player: AVQueuePlayer?
+    @State private var mapZoom: CGFloat = 1.0
+    @State private var lastMapZoom: CGFloat = 1.0
+    @State private var mapPan: CGSize = .zero
+    @State private var lastMapPan: CGSize = .zero
+
+    /// Preloaded Danfe flight PNGs so wing-flap animation never flickers to 🦚.
+    private static let danfeSprites: [String: UIImage] = {
+        let names = ["danfe_perched.png", "danfe_wings_up.png", "danfe_wings_down.png", "danfe_landing.png"]
+        var dict: [String: UIImage] = [:]
+        for name in names {
+            if let url = URL(string: GharAPI.baseURLString + "/images/danfe/" + name),
+               url.isFileURL,
+               let img = UIImage(contentsOfFile: url.path) {
+                dict[name] = img
+            }
+        }
+        return dict
+    }()
 
     private var allPlaces: [MapPlace] { MAP_PINS + MAP_LANDMARKS }
     private var totalPlaces: Int { allPlaces.count }
@@ -248,7 +266,7 @@ struct DanfeMapView: View {
                             .foregroundStyle(.orange)
                         Text("Kathmandu and Pokhara are free to explore — unlock Premium to fly Danfe to the other 4 pins and find all 21 hidden places!")
                             .font(.subheadline)
-                        Button("Unlock Premium — $7.99 once") { showingPaywall = true }
+                        Button("Unlock Ghar Premium") { showingPaywall = true }
                             .buttonStyle(.borderedProminent)
                     }
                     .padding()
@@ -313,6 +331,11 @@ struct DanfeMapView: View {
             }
         }
         .sheet(isPresented: $showingPaywall) { PaywallView() }
+        .onDisappear {
+            danfeFlightTask?.cancel()
+            danfeFlightTask = nil
+            stopAudio()
+        }
         .alert("🎉 Congratulations!", isPresented: $showingCompletion) {
             Button("Keep exploring", role: .cancel) {}
         } message: {
@@ -390,13 +413,10 @@ struct DanfeMapView: View {
                                 .onTapGesture { onPlaceTap(place) }
                         }
                     }
-                    // Danfe himself — the real monal art, not an
-                    // emoji on a disc. He flies (wings flap), lands,
-                    // then perches. The art is 800x800, drawn big
-                    // enough to see his colours.
-                    AsyncImage(url: URL(string: GharAPI.baseURLString + "/images/danfe/" + danfeImageName)) { phase in
-                        if let image = phase.image {
-                            image
+                    // Danfe himself — preloaded UIImages so wing flaps never flicker.
+                    Group {
+                        if let uiImage = Self.danfeSprites[danfeImageName] {
+                            Image(uiImage: uiImage)
                                 .resizable()
                                 .scaledToFit()
                                 .frame(width: 64, height: 64)
@@ -408,10 +428,68 @@ struct DanfeMapView: View {
                     .position(x: danfePos.x * scale, y: danfePos.y * scale)
                     .animation(.easeInOut(duration: 1.1), value: danfePos)
                 }
+                .scaleEffect(mapZoom)
+                .offset(mapPan)
             }
         }
         .aspectRatio(CGSize(width: 1000, height: 560), contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 16))
+        .contentShape(Rectangle())
+        .gesture(
+            MagnifyGesture()
+                .onChanged { value in
+                    mapZoom = min(max(lastMapZoom * value.magnification, 1.0), 3.0)
+                    if mapZoom <= 1.01 { mapPan = .zero; lastMapPan = .zero }
+                }
+                .onEnded { _ in
+                    lastMapZoom = mapZoom
+                }
+        )
+        .simultaneousGesture(
+            DragGesture()
+                .onChanged { value in
+                    guard mapZoom > 1.01 else { return }
+                    mapPan = CGSize(
+                        width: lastMapPan.width + value.translation.width,
+                        height: lastMapPan.height + value.translation.height
+                    )
+                }
+                .onEnded { _ in
+                    if mapZoom > 1.01 { lastMapPan = mapPan }
+                }
+        )
+        .overlay(alignment: .topTrailing) {
+            HStack(spacing: 6) {
+                if mapZoom > 1.05 {
+                    Button("Reset") {
+                        withAnimation(.spring(response: 0.3)) {
+                            mapZoom = 1.0; lastMapZoom = 1.0
+                            mapPan = .zero; lastMapPan = .zero
+                        }
+                    }
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.ultraThinMaterial)
+                    .clipShape(Capsule())
+                }
+                Button {
+                    withAnimation(.spring(response: 0.3)) {
+                        let next = mapZoom < 1.8 ? 2.0 : 1.0
+                        mapZoom = next; lastMapZoom = next
+                        if next == 1.0 { mapPan = .zero; lastMapPan = .zero }
+                    }
+                } label: {
+                    Image(systemName: mapZoom > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass")
+                        .font(.caption.bold())
+                        .padding(6)
+                        .background(.ultraThinMaterial)
+                        .clipShape(Circle())
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(8)
+        }
         .shadow(radius: 4)
     }
 

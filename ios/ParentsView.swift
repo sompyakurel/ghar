@@ -12,20 +12,26 @@ struct ParentsView: View {
     /// appears once it is set.
     let pack: ContentPack?
 
+    private enum GateTarget { case signIn, dashboard }
+
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var auth: AuthService
     @ObservedObject private var premium = PremiumManager.shared
     @AppStorage("ghar.premium.unlocked") private var isUnlockedFlag = false
-    @State private var showingGate = false
+    @State private var pendingGateTarget: GateTarget?
     @State private var showingSignIn = false
+    @State private var showingDashboard = false
 
     private var totalXP: Int {
         UserDefaults.standard.integer(forKey: "ghar.xp.total")
     }
 
     private var missionsDone: Int {
-        let data = UserDefaults.standard.data(forKey: "ghar.missions.completed") ?? Data()
-        return (try? JSONDecoder().decode(Set<String>.self, from: data))?.count ?? 0
+        let completedData = UserDefaults.standard.data(forKey: "ghar.missions.completed") ?? Data()
+        let verifiedData = UserDefaults.standard.data(forKey: "ghar.missions.verified") ?? Data()
+        let completed = (try? JSONDecoder().decode(Set<String>.self, from: completedData)) ?? []
+        let verified = (try? JSONDecoder().decode(Set<String>.self, from: verifiedData)) ?? []
+        return completed.union(verified).count
     }
 
     private var quizCorrect: Int {
@@ -37,7 +43,7 @@ struct ParentsView: View {
     }
 
     private var dayStreak: Int {
-        UserDefaults.standard.integer(forKey: "ghar.streak.count")
+        Streak.activeCount
     }
 
     var body: some View {
@@ -61,13 +67,14 @@ struct ParentsView: View {
                 // parent dashboard, from the server — what each learner
                 // did today, their progress, and everything that syncs.
                 // No Ask Bhunte history here; Ask stays website-only.
-                if let pack {
+                if pack != nil {
                     Section("Dashboard") {
-                        NavigationLink {
-                            ParentDashboardView(pack: pack)
+                        Button {
+                            pendingGateTarget = .dashboard
                         } label: {
                             HStack {
                                 Text("📊 Parent dashboard")
+                                    .foregroundStyle(.primary)
                                 Spacer()
                                 Text("Per child, from the server")
                                     .font(.caption)
@@ -85,12 +92,12 @@ struct ParentsView: View {
                             Text(auth.email ?? "")
                                 .foregroundStyle(.secondary)
                         }
-                        Button("Manage account") { showingGate = true }
+                        Button("Manage account") { pendingGateTarget = .signIn }
                     } else {
                         Text("Not signed in. Progress on this device isn't synced yet.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        Button("Sign in") { showingGate = true }
+                        Button("Sign in") { pendingGateTarget = .signIn }
                     }
                 }
 
@@ -114,18 +121,34 @@ struct ParentsView: View {
                     Button("Done") { dismiss() }
                 }
             }
-            .sheet(isPresented: $showingGate) {
+            .sheet(isPresented: Binding(
+                get: { pendingGateTarget != nil },
+                set: { if !$0 { pendingGateTarget = nil } }
+            )) {
+                let target = pendingGateTarget
                 ParentalGateView {
                     // The gate dismisses itself first; give the sheet a
-                    // beat to close before the sign-in sheet opens, or
+                    // beat to close before the target sheet opens, or
                     // SwiftUI drops the second presentation.
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                        showingSignIn = true
+                        switch target {
+                        case .signIn:
+                            showingSignIn = true
+                        case .dashboard:
+                            showingDashboard = true
+                        case .none:
+                            break
+                        }
                     }
                 }
             }
             .sheet(isPresented: $showingSignIn) {
                 SignInView()
+            }
+            .sheet(isPresented: $showingDashboard) {
+                if let pack {
+                    ParentDashboardView(pack: pack)
+                }
             }
         }
     }

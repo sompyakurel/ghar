@@ -1,5 +1,30 @@
 import SwiftUI
 import UIKit
+import AVFoundation
+
+/// Plays bundled game voice clips (`Content/audio/games/<clip>.m4a`) when
+/// available, falling back to `NepaliSpeaker` TTS until the recordings are
+/// added to `backend/app/static/audio/games/`.
+enum GameVoice {
+    private static var player: AVPlayer?
+
+    static func play(clip: String, nepali: String, romanized: String) {
+        let base = GharAPI.baseURLString.hasSuffix("/")
+            ? String(GharAPI.baseURLString.dropLast())
+            : GharAPI.baseURLString
+        let candidates = ["\(base)/audio/games/\(clip).m4a", "\(base)/audio/games/\(clip).mp3"]
+        if let url = candidates.compactMap({ URL(string: $0) }).first(where: { !$0.isFileURL || FileManager.default.fileExists(atPath: $0.path) }) {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default)
+            try? session.setActive(true)
+            player?.pause()
+            player = AVPlayer(url: url)
+            player?.play()
+        } else {
+            NepaliSpeaker.say(nepali: nepali, romanized: romanized)
+        }
+    }
+}
 
 /// Chess board themes + piece sets — copied from the website's
 /// chess.html (CHESS_THEMES + PIECE_SETS, 2026-11-11).
@@ -195,18 +220,19 @@ struct ChessPieceArt: View {
 /// piece colours) + the name — the website's `.chess-theme` button.
 struct ChessBoardThemePicker: View {
     @Binding var theme: ChessBoardTheme
+    private let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("🎨 Board theme")
                 .font(.subheadline).bold()
-            HStack(spacing: 8) {
+            LazyVGrid(columns: columns, spacing: 8) {
                 ForEach(ChessBoardTheme.allCases) { t in
                     Button {
                         theme = t
                         ChessThemeStore.boardTheme = t
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 6) {
                             ZStack {
                                 Circle().fill(t.pieceB).frame(width: 20, height: 20)
                                 Text("♞").font(.system(size: 11)).foregroundStyle(t.pieceW)
@@ -215,13 +241,17 @@ struct ChessBoardThemePicker: View {
                                 Circle().fill(t.pieceW).frame(width: 20, height: 20)
                                 Text("♟").font(.system(size: 11)).foregroundStyle(t.pieceB)
                             }
-                            Text(t.name).font(.caption).bold()
+                            Text(t.name)
+                                .font(.caption).bold()
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
                         }
-                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
                         .background(Color(.systemBackground))
                         .clipShape(Capsule())
-                        .overlay(Capsule().stroke(theme == t ? Color.orange : Color.clear, lineWidth: 2))
-                        .shadow(color: .black.opacity(0.08), radius: 2, x: 0, y: 1)
+                        .overlay(Capsule().stroke(theme == t ? Color.orange : Color.gray.opacity(0.2), lineWidth: theme == t ? 2 : 1))
+                        .shadow(color: .black.opacity(0.06), radius: 2, x: 0, y: 1)
                     }
                     .buttonStyle(.plain)
                 }
@@ -230,24 +260,22 @@ struct ChessBoardThemePicker: View {
     }
 }
 
-/// Piece-set picker: a pill per set with the set's knight art +
-/// the name — the website's piece-set picker (which shows the
-/// knight of each set). Falls back to the ♞ glyph until the art
-/// is bundled.
+/// Piece-set picker: a 2×2 grid of pills with each set's knight art + name.
 struct ChessPieceSetPicker: View {
     @Binding var pieceSet: ChessPieceSet
+    private let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("♞ Piece set")
                 .font(.subheadline).bold()
-            HStack(spacing: 8) {
+            LazyVGrid(columns: columns, spacing: 8) {
                 ForEach(ChessPieceSet.allCases) { s in
                     Button {
                         pieceSet = s
                         ChessThemeStore.pieceSet = s
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 6) {
                             if let img = chessPieceImage(set: s, kind: .knight, color: .white) {
                                 Image(uiImage: img)
                                     .resizable().scaledToFit()
@@ -255,13 +283,17 @@ struct ChessPieceSetPicker: View {
                             } else {
                                 Text("♞").font(.system(size: 22))
                             }
-                            Text(s.name).font(.caption).bold()
+                            Text(s.name)
+                                .font(.caption).bold()
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
                         }
-                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
                         .background(Color(.systemBackground))
                         .clipShape(Capsule())
-                        .overlay(Capsule().stroke(pieceSet == s ? Color.orange : Color.clear, lineWidth: 2))
-                        .shadow(color: .black.opacity(0.08), radius: 2, x: 0, y: 1)
+                        .overlay(Capsule().stroke(pieceSet == s ? Color.orange : Color.gray.opacity(0.2), lineWidth: pieceSet == s ? 2 : 1))
+                        .shadow(color: .black.opacity(0.06), radius: 2, x: 0, y: 1)
                     }
                     .buttonStyle(.plain)
                 }

@@ -20,11 +20,14 @@ final class SpeakCompare: ObservableObject {
     @Published var elapsed: TimeInterval = 0
     @Published var hasRecording = false
     @Published var errorMessage: String?
+    @Published var levels: [CGFloat] = Array(repeating: 0.15, count: 12)
 
     private var recorder: AVAudioRecorder?
     private var tickTimer: Timer?
     private var modelPlayer: AVPlayer?
     private var mePlayer: AVPlayer?
+    private var comparePlayer: AVQueuePlayer?
+    private var isCleanedUp = false
     // Serial queue for audio-session work (same reason as MissionRecorder:
     // setActive can block the main thread).
     private let sessionQueue = DispatchQueue(label: "ghar.speakCompare", qos: .userInitiated)
@@ -47,7 +50,9 @@ final class SpeakCompare: ObservableObject {
     }
 
     func startRecording() {
+        stopPlayers()
         errorMessage = nil
+        isCleanedUp = false
         sessionQueue.async { [weak self] in
             guard let self else { return }
             let session = AVAudioSession.sharedInstance()
@@ -60,14 +65,20 @@ final class SpeakCompare: ObservableObject {
                 AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
             ]
             let recorder = try? AVAudioRecorder(url: self.fileURL, settings: settings)
+            recorder?.isMeteringEnabled = true
             recorder?.record()
             let started = recorder?.isRecording ?? false
             DispatchQueue.main.async {
+                guard !self.isCleanedUp else {
+                    recorder?.stop()
+                    return
+                }
                 if started {
                     self.recorder = recorder
                     self.isRecording = true
                     self.hasRecording = false
                     self.elapsed = 0
+                    self.levels = Array(repeating: 0.15, count: 12)
                     self.startTick()
                 } else {
                     self.errorMessage = "Couldn't start the microphone. Try again!"
@@ -107,6 +118,14 @@ final class SpeakCompare: ObservableObject {
         mePlayer?.play()
     }
 
+    func playCompare(modelURL: URL) {
+        guard hasRecording else { return }
+        stopPlayers()
+        let items = [AVPlayerItem(url: modelURL), AVPlayerItem(url: fileURL)]
+        comparePlayer = AVQueuePlayer(items: items)
+        comparePlayer?.play()
+    }
+
     /// "Try again": drop the take so the next recording starts fresh.
     func reset() {
         stopPlayers()
@@ -117,25 +136,34 @@ final class SpeakCompare: ObservableObject {
 
     /// View is going away: stop everything and delete the temp file.
     func cleanup() {
+        isCleanedUp = true
         tickTimer?.invalidate()
         tickTimer = nil
         recorder?.stop()
         recorder = nil
         stopPlayers()
         try? FileManager.default.removeItem(at: fileURL)
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default)
-        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        sessionQueue.async {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default)
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     private func startTick() {
         tickTimer?.invalidate()
-        // 10-second safety net: a kid who walks away mid-record doesn't
-        // fill the temp folder or drain the battery.
-        tickTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        // 10-second safety net + live audio level metering at ~12.5 Hz.
+        tickTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.isRecording else { return }
-                self.elapsed += 0.5
+                self.elapsed += 0.08
+                if let rec = self.recorder {
+                    rec.updateMeters()
+                    let power = rec.averagePower(forChannel: 0) // -160...0 dB
+                    let normalized = CGFloat(max(0.12, min(1.0, (power + 50) / 45)))
+                    self.levels.removeFirst()
+                    self.levels.append(normalized)
+                }
                 if self.elapsed >= 10 { self.stopRecording() }
             }
         }
@@ -146,6 +174,8 @@ final class SpeakCompare: ObservableObject {
         modelPlayer = nil
         mePlayer?.pause()
         mePlayer = nil
+        comparePlayer?.pause()
+        comparePlayer = nil
     }
 }
 
@@ -179,11 +209,20 @@ struct SpeakCheckView: View {
                 .padding(.top)
 
                 if permissionDenied {
-                    Text("Microphone is off — turn it on in Settings to practice speaking.")
+                    VStack(spacing: 8) {
+                        Text("Microphone is off — turn it on in Settings to practice speaking.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal)
+                        Button("Open Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        }
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal)
+                        .buttonStyle(.bordered)
+                    }
                 }
 
                 // Step 1: hear the model.
@@ -203,7 +242,16 @@ struct SpeakCheckView: View {
 
                 // Step 2: record yourself.
                 if compare.isRecording {
-                    VStack(spacing: 10) {
+                    VStack(spacing: 12) {
+                        HStack(alignment: .center, spacing: 5) {
+                            ForEach(Array(compare.levels.enumerated()), id: \.offset) { _, level in
+                                Capsule()
+                                    .fill(Color.red.gradient)
+                                    .frame(width: 6, height: max(8, level * 42))
+                                    .animation(.easeOut(duration: 0.08), value: level)
+                            }
+                        }
+                        .frame(height: 44)
                         Text("● Recording… \(Int(compare.elapsed))s")
                             .font(.headline)
                             .foregroundStyle(.red)
@@ -229,6 +277,17 @@ struct SpeakCheckView: View {
                     VStack(spacing: 12) {
                         Text("3 · Compare — how close were you?")
                             .font(.headline)
+                        if word.hasAudio ?? true {
+                            Button {
+                                if let url = URL(string: GharAPI.baseURLString + word.audioUrl) {
+                                    compare.playCompare(modelURL: url)
+                                }
+                            } label: {
+                                Label("Compare: Model → Me", systemImage: "waveform")
+                                    .font(.headline)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
                         HStack(spacing: 16) {
                             Button {
                                 playModel()
@@ -236,6 +295,7 @@ struct SpeakCheckView: View {
                                 Label("Hear model", systemImage: "speaker.wave.2.fill")
                             }
                             .buttonStyle(.bordered)
+                            .disabled(!(word.hasAudio ?? true))
                             Button {
                                 compare.playMe()
                             } label: {

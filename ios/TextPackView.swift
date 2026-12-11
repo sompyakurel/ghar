@@ -57,6 +57,7 @@ struct TextPackView: View {
         .navigationTitle("Text Pack 💬")
         .navigationBarTitleDisplayMode(.large)
         .onAppear {
+            DeckProgress.beginSession(for: deck)
             DeckProgress.evaluate(deck)
             checkTeenPrize()
         }
@@ -91,11 +92,12 @@ struct TextPackView: View {
         guard word.hasAudio == true,
               let url = URL(string: GharAPI.baseURLString + word.audioUrl) else { return }
         player?.pause()
-        player = AVPlayer(url: url)
+        let item = AVPlayerItem(url: url)
+        player = AVPlayer(playerItem: item)
         player?.play()
-        // Teen decks complete like the kids' decks: hear every phrase.
-        DeckProgress.markHeard(word.id)
-        DeckProgress.evaluate(deck)
+        // Teen decks complete like the kids' decks: hear every phrase,
+        // waiting for the final phrase to finish before celebrating.
+        DeckProgress.recordHeard(word.id, in: deck, after: item)
         checkTeenPrize()
     }
 

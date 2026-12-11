@@ -319,7 +319,7 @@ struct DotTraceArea: View {
                         let p = CGPoint(x: v.location.x / w, y: v.location.y / h)
                         guard p.x >= 0, p.x <= 1, p.y >= 0, p.y <= 1 else { return }
                         current.append(p)
-                        checkHits(p)
+                        checkHits(p, in: CGSize(width: w, height: h))
                     }
                     .onEnded { _ in
                         if !current.isEmpty {
@@ -365,16 +365,25 @@ struct DotTraceArea: View {
         }
     }
 
-    private func checkHits(_ p: CGPoint) {
+    private func checkHits(_ p: CGPoint, in size: CGSize) {
+        // Measure hit & jump distances in isotropic screen points so the
+        // 2:1 word box has the same finger tolerance vertically as horizontally.
+        let hitR = max(18.0, size.width * 0.05)
+        let maxJ = max(56.0, size.width * 0.16)
+        let px = p.x * size.width
+        let py = p.y * size.height
         for (i, t) in points.enumerated() where !hitSet.contains(i) {
-            let dx = p.x - t.x, dy = p.y - t.y
-            guard dx * dx + dy * dy < hitRadius * hitRadius else { continue }
+            let tx = t.x * size.width
+            let ty = t.y * size.height
+            let dx = px - tx, dy = py - ty
+            guard dx * dx + dy * dy < hitR * hitR else { continue }
             // Anti-scribble: the dot must be near the last hit dot (or be
             // the first hit of this stroke). Teleporting across the picture
             // doesn't count.
             if let last = lastHit {
-                let jx = t.x - last.x, jy = t.y - last.y
-                guard jx * jx + jy * jy < maxJump * maxJump else { continue }
+                let jx = tx - last.x * size.width
+                let jy = ty - last.y * size.height
+                guard jx * jx + jy * jy < maxJ * maxJ else { continue }
             }
             hitSet.insert(i)
             lastHit = t
@@ -493,42 +502,54 @@ struct GiftBoxView: View {
     }
 
     private func openBox() {
-        // Synchronous guard + flag: the prize is granted inside a
-        // 0.6s delayed closure, so without this a second tap in
-        // the shake window scheduled a second grant (audit R7).
+        // Synchronous guard + flag: prevents double-tap or re-claiming an
+        // already-opened deck's box from ever paying out twice.
         guard !opening, !opened else { return }
+        if let deckID {
+            let alreadyOpened = (try? JSONDecoder().decode(Set<String>.self, from: giftBoxData)) ?? Set<String>()
+            if alreadyOpened.contains(deckID) {
+                dismiss()
+                return
+            }
+        }
         opening = true
-        // Shake first, then burst open with the prize.
+        // Pay out & record the box claim immediately so swiping the sheet down
+        // during the 0.6s shake never loses the earned prize or XP.
+        var owned = (try? JSONDecoder().decode(Set<String>.self, from: ownedData)) ?? Set<String>()
+        let unowned = mysteryBoxPrizes.filter { !owned.contains($0.id) }
+        let chosenItem = unowned.randomElement()
+        let chosenXP: Int
+        if let item = chosenItem {
+            owned.insert(item.id)
+            ownedData = (try? JSONEncoder().encode(owned)) ?? Data()
+            chosenXP = 0
+        } else {
+            chosenXP = Int.random(in: 10...30)
+            totalXP += chosenXP
+        }
+        if let deckID {
+            var openedIDs = (try? JSONDecoder().decode(Set<String>.self, from: giftBoxData)) ?? Set<String>()
+            openedIDs.insert(deckID)
+            giftBoxData = (try? JSONEncoder().encode(openedIDs)) ?? Data()
+        }
+        // Shake first, then burst open with the prize reveal.
         shaking = true
         WinFanfare.play()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
             shaking = false
             opening = false
-            // The prize: one random unowned mystery item for My Ghar.
-            // All owned already? Fall back to a bonus XP prize.
-            var owned = (try? JSONDecoder().decode(Set<String>.self, from: ownedData)) ?? Set<String>()
-            let unowned = mysteryBoxPrizes.filter { !owned.contains($0.id) }
-            if let item = unowned.randomElement() {
-                owned.insert(item.id)
-                ownedData = (try? JSONEncoder().encode(owned)) ?? Data()
-                prizeItem = item
+            prizeItem = chosenItem
+            prizeXP = chosenXP
+            if let item = chosenItem {
                 // Prize name in the cloned voice when the clip is bundled, TTS otherwise.
-                if let url = URL(string: GharAPI.baseURLString + "/audio/nepal-v1/myghar_\(item.id)_np.m4a") {
+                if let url = URL(string: GharAPI.baseURLString + "/audio/nepal-v1/myghar_\(item.id)_np.m4a"),
+                   (!url.isFileURL || FileManager.default.fileExists(atPath: url.path)) {
                     audioPlayer?.pause()
                     audioPlayer = AVPlayer(url: url)
                     audioPlayer?.play()
                 } else {
                     NepaliSpeaker.say(nepali: item.nameNe, romanized: item.romanized)
                 }
-            } else {
-                prizeXP = Int.random(in: 10...30)
-                totalXP += prizeXP
-            }
-            // Mark this deck's box as claimed (once per deck).
-            if let deckID {
-                var openedIDs = (try? JSONDecoder().decode(Set<String>.self, from: giftBoxData)) ?? Set<String>()
-                openedIDs.insert(deckID)
-                giftBoxData = (try? JSONEncoder().encode(openedIDs)) ?? Data()
             }
             withAnimation { opened = true }
             showConfetti = true

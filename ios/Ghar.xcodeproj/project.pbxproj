@@ -52,11 +52,25 @@
 		E7FC071BF55D45F4E77C7F7F /* TextPackView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C77FE75B228FD6BC3C264E20 /* TextPackView.swift */; };
 		EEEEEEEEEEEEEEEEEEEEEEEE /* GharAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAAAAAAAAAAAAAAAAAAAAAA /* GharAPI.swift */; };
 		F2F2F2F2F2F2F2F2F2F2F2F202 /* ParentDashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2F2F2F2F2F2F2F2F2F2F2F201 /* ParentDashboardView.swift */; };
+		F7F7F7F7F7F7F7F7F7F7F702 /* PremiumPaywall.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7F7F7F7F7F7F7F7F7F7F701 /* PremiumPaywall.swift */; };
+		F8F8F8F8F8F8F8F8F8F8F802 /* TalkToSugaView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8F8F8F8F8F8F8F8F8F8F801 /* TalkToSugaView.swift */; };
+		F8F8F8F8F8F8F8F8F8F8F804 /* DevanagariStrokes.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8F8F8F8F8F8F8F8F8F8F803 /* DevanagariStrokes.swift */; };
+		F8F8F8F8F8F8F8F8F8F8F806 /* SharePlayGames.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8F8F8F8F8F8F8F8F8F8F805 /* SharePlayGames.swift */; };
+		FA0000000000000000000002 /* HouseHuntView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA0000000000000000000001 /* HouseHuntView.swift */; };
+		FA0000000000000000000004 /* SigLIP2Image.mlpackage in Sources */ = {isa = PBXBuildFile; fileRef = FA0000000000000000000003 /* SigLIP2Image.mlpackage */; };
+		FA0000000000000000000006 /* house_hunt_siglip2.json in Resources */ = {isa = PBXBuildFile; fileRef = FA0000000000000000000005 /* house_hunt_siglip2.json */; };
+		FA0000000000000000000008 /* house_hunt_siglip2.bin in Resources */ = {isa = PBXBuildFile; fileRef = FA0000000000000000000007 /* house_hunt_siglip2.bin */; };
+		F8F8F8F8F8F8F8F8F8F8F808 /* WidgetSharedStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8F8F8F8F8F8F8F8F8F8F807 /* WidgetSharedStore.swift */; };
+		F9F9F9F9F9F9F9F9F9F9F902 /* GharWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9F9F9F9F9F9F9F9F9F9F901 /* GharWidget.swift */; };
+		F9F9F9F9F9F9F9F9F9F9F903 /* WidgetSharedStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8F8F8F8F8F8F8F8F8F8F807 /* WidgetSharedStore.swift */; };
+		F9F9F9F9F9F9F9F9F9F9F905 /* GharWidgetExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F9F9F9F9F9F9F9F9F9F9F904 /* GharWidgetExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		F3F0633BD0F045548DB90528 /* BalloonPopView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33F5CC9FB47F4C04B9D98ADD /* BalloonPopView.swift */; };
 		F5F5F5F5F5F5F5F5F5F5F502 /* RiveBhunteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5F5F5F5F5F5F5F5F5F5F501 /* RiveBhunteView.swift */; };
+		FA000000000000000000000A /* RiveSugaView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA0000000000000000000009 /* RiveSugaView.swift */; };
 		F5F5F5F5F5F5F5F5F5F5F504 /* bhunte.riv in Resources */ = {isa = PBXBuildFile; fileRef = F5F5F5F5F5F5F5F5F5F5F503 /* bhunte.riv */; };
 		F5F5F5F5F5F5F5F5F5F5F506 /* puppy.riv in Resources */ = {isa = PBXBuildFile; fileRef = F5F5F5F5F5F5F5F5F5F5F505 /* puppy.riv */; };
 		F5F5F5F5F5F5F5F5F5F5F508 /* grownup.riv in Resources */ = {isa = PBXBuildFile; fileRef = F5F5F5F5F5F5F5F5F5F5F507 /* grownup.riv */; };
+		F6F6F6F6F6F6F6F6F6F6F602 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = F6F6F6F6F6F6F6F6F6F6F601 /* PrivacyInfo.xcprivacy */; };
 		FAFE4E7489E14581B70E0082 /* LeaderboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66732179561E40E788B668EF /* LeaderboardView.swift */; };
 		FDE117886E0744F3B34D2B76 /* DogView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000000 /* DogView.swift */; };
 /* End PBXBuildFile section */
@@ -111,10 +125,25 @@
 		D7D7D7D7D7D7D7D7D7D7D701 /* BaghChalDuelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BaghChalDuelView.swift; sourceTree = "<group>"; };
 		E1E1E1E1E1E1E1E1E1E1E101 /* PlacesQuizView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlacesQuizView.swift; sourceTree = "<group>"; };
 		F2F2F2F2F2F2F2F2F2F2F2F201 /* ParentDashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ParentDashboardView.swift; sourceTree = "<group>"; };
+		F7F7F7F7F7F7F7F7F7F7F701 /* PremiumPaywall.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PremiumPaywall.swift; sourceTree = "<group>"; };
+		F8F8F8F8F8F8F8F8F8F8F801 /* TalkToSugaView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalkToSugaView.swift; sourceTree = "<group>"; };
+		F8F8F8F8F8F8F8F8F8F8F803 /* DevanagariStrokes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevanagariStrokes.swift; sourceTree = "<group>"; };
+		F8F8F8F8F8F8F8F8F8F8F805 /* SharePlayGames.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharePlayGames.swift; sourceTree = "<group>"; };
+		FA0000000000000000000001 /* HouseHuntView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HouseHuntView.swift; sourceTree = "<group>"; };
+		FA0000000000000000000003 /* SigLIP2Image.mlpackage */ = {isa = PBXFileReference; lastKnownFileType = folder.mlpackage; path = SigLIP2Image.mlpackage; sourceTree = "<group>"; };
+		FA0000000000000000000005 /* house_hunt_siglip2.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = house_hunt_siglip2.json; sourceTree = "<group>"; };
+		FA0000000000000000000007 /* house_hunt_siglip2.bin */ = {isa = PBXFileReference; lastKnownFileType = archive.macbinary; path = house_hunt_siglip2.bin; sourceTree = "<group>"; };
+		F8F8F8F8F8F8F8F8F8F8F807 /* WidgetSharedStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetSharedStore.swift; sourceTree = "<group>"; };
+		F9F9F9F9F9F9F9F9F9F9F901 /* GharWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GharWidget/GharWidget.swift; sourceTree = "<group>"; };
+		F9F9F9F9F9F9F9F9F9F9F904 /* GharWidgetExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = GharWidgetExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		F9F9F9F9F9F9F9F9F9F9F906 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = GharWidget/Info.plist; sourceTree = "<group>"; };
+		F9F9F9F9F9F9F9F9F9F9F907 /* GharWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = GharWidget/GharWidget.entitlements; sourceTree = "<group>"; };
 		F5F5F5F5F5F5F5F5F5F5F501 /* RiveBhunteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RiveBhunteView.swift; sourceTree = "<group>"; };
+		FA0000000000000000000009 /* RiveSugaView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RiveSugaView.swift; sourceTree = "<group>"; };
 		F5F5F5F5F5F5F5F5F5F5F503 /* bhunte.riv */ = {isa = PBXFileReference; lastKnownFileType = file; path = bhunte.riv; sourceTree = "<group>"; };
 		F5F5F5F5F5F5F5F5F5F5F505 /* puppy.riv */ = {isa = PBXFileReference; lastKnownFileType = file; path = puppy.riv; sourceTree = "<group>"; };
 		F5F5F5F5F5F5F5F5F5F5F507 /* grownup.riv */ = {isa = PBXFileReference; lastKnownFileType = file; path = grownup.riv; sourceTree = "<group>"; };
+		F6F6F6F6F6F6F6F6F6F6F601 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -126,6 +155,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		F9F9F9F9F9F9F9F9F9F9F922 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -133,6 +169,7 @@
 			isa = PBXGroup;
 			children = (
 				7A40B28930C395AC007AC07C /* Ghar.entitlements */,
+				F6F6F6F6F6F6F6F6F6F6F601 /* PrivacyInfo.xcprivacy */,
 				333333333333333333333333,
 				444444444444444444444444 /* Products */,
 			);
@@ -152,6 +189,7 @@
 				66732179561E40E788B668EF /* LeaderboardView.swift */,
 				3AD624EBAE3638CB9449404D /* SentencesView.swift */,
 				F5F5F5F5F5F5F5F5F5F5F501 /* RiveBhunteView.swift */,
+				FA0000000000000000000009 /* RiveSugaView.swift */,
 				F5F5F5F5F5F5F5F5F5F5F503 /* bhunte.riv */,
 				F5F5F5F5F5F5F5F5F5F5F505 /* puppy.riv */,
 				F5F5F5F5F5F5F5F5F5F5F507 /* grownup.riv */,
@@ -171,6 +209,18 @@
 				D0D0D0D0D0D0D0D0D0D0D0D001 /* DanfeMapView.swift */,
 				E1E1E1E1E1E1E1E1E1E1E101 /* PlacesQuizView.swift */,
 				F2F2F2F2F2F2F2F2F2F2F2F201 /* ParentDashboardView.swift */,
+				F7F7F7F7F7F7F7F7F7F7F701 /* PremiumPaywall.swift */,
+				F8F8F8F8F8F8F8F8F8F8F801 /* TalkToSugaView.swift */,
+				F8F8F8F8F8F8F8F8F8F8F803 /* DevanagariStrokes.swift */,
+				F8F8F8F8F8F8F8F8F8F8F805 /* SharePlayGames.swift */,
+				FA0000000000000000000001 /* HouseHuntView.swift */,
+				FA0000000000000000000003 /* SigLIP2Image.mlpackage */,
+				FA0000000000000000000005 /* house_hunt_siglip2.json */,
+				FA0000000000000000000007 /* house_hunt_siglip2.bin */,
+				F8F8F8F8F8F8F8F8F8F8F807 /* WidgetSharedStore.swift */,
+				F9F9F9F9F9F9F9F9F9F9F901 /* GharWidget.swift */,
+				F9F9F9F9F9F9F9F9F9F9F906 /* Info.plist */,
+				F9F9F9F9F9F9F9F9F9F9F907 /* GharWidget.entitlements */,
 				C1C1C1C1C1C1C1C1C1C1C101 /* ChessEngine.swift */,
 				C2C2C2C2C2C2C2C2C2C2C201 /* FriendGamesAPI.swift */,
 				C3C3C3C3C3C3C3C3C3C3C301 /* FriendGamesView.swift */,
@@ -199,11 +249,44 @@
 			isa = PBXGroup;
 			children = (
 				666666666666666666666666 /* Ghar.app */,
+				F9F9F9F9F9F9F9F9F9F9F904 /* GharWidgetExtension.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
+
+/* Begin PBXContainerItemProxy section */
+		F9F9F9F9F9F9F9F9F9F9F910 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 111111111111111111111111 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F9F9F9F9F9F9F9F9F9F9F920;
+			remoteInfo = GharWidgetExtension;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		F9F9F9F9F9F9F9F9F9F9F912 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				F9F9F9F9F9F9F9F9F9F9F905 /* GharWidgetExtension.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		F9F9F9F9F9F9F9F9F9F9F911 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = F9F9F9F9F9F9F9F9F9F9F920 /* GharWidgetExtension */;
+			targetProxy = F9F9F9F9F9F9F9F9F9F9F910 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin PBXNativeTarget section */
 		555555555555555555555555 /* Ghar */ = {
@@ -214,10 +297,12 @@
 				121212121212121212121212 /* Frameworks */,
 				B1B1B1B1B1B1B1B1B1B1B1B1 /* Bundle Content */,
 				343434343434343434343434 /* Resources */,
+				F9F9F9F9F9F9F9F9F9F9F912 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				F9F9F9F9F9F9F9F9F9F9F911 /* PBXTargetDependency */,
 			);
 			name = Ghar;
 			packageProductDependencies = (
@@ -226,6 +311,22 @@
 			productName = Ghar;
 			productReference = 666666666666666666666666 /* Ghar.app */;
 			productType = "com.apple.product-type.application";
+		};
+		F9F9F9F9F9F9F9F9F9F9F920 /* GharWidgetExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F9F9F9F9F9F9F9F9F9F9F930 /* Build configuration list for PBXNativeTarget "GharWidgetExtension" */;
+			buildPhases = (
+				F9F9F9F9F9F9F9F9F9F9F921 /* Sources */,
+				F9F9F9F9F9F9F9F9F9F9F922 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = GharWidgetExtension;
+			productName = GharWidgetExtension;
+			productReference = F9F9F9F9F9F9F9F9F9F9F904 /* GharWidgetExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -253,6 +354,7 @@
 			projectRoot = "";
 			targets = (
 				555555555555555555555555 /* Ghar */,
+				F9F9F9F9F9F9F9F9F9F9F920 /* GharWidgetExtension */,
 			);
 		};
 /* End PBXProject section */
@@ -270,6 +372,9 @@
 				F5F5F5F5F5F5F5F5F5F5F504 /* bhunte.riv in Resources */,
 				F5F5F5F5F5F5F5F5F5F5F506 /* puppy.riv in Resources */,
 				F5F5F5F5F5F5F5F5F5F5F508 /* grownup.riv in Resources */,
+				F6F6F6F6F6F6F6F6F6F6F602 /* PrivacyInfo.xcprivacy in Resources */,
+				FA0000000000000000000006 /* house_hunt_siglip2.json in Resources */,
+				FA0000000000000000000008 /* house_hunt_siglip2.bin in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -309,6 +414,7 @@
 				FAFE4E7489E14581B70E0082 /* LeaderboardView.swift in Sources */,
 				44D65358D62BE4DC9271C053 /* SentencesView.swift in Sources */,
 				F5F5F5F5F5F5F5F5F5F5F502 /* RiveBhunteView.swift in Sources */,
+				FA000000000000000000000A /* RiveSugaView.swift in Sources */,
 				A29589B436657A5A85B00726 /* SentenceBuilderView.swift in Sources */,
 				111111111111111111111112 /* ParentsView.swift in Sources */,
 				222222222222222222222223 /* SpeakCheckView.swift in Sources */,
@@ -325,6 +431,13 @@
 				D0D0D0D0D0D0D0D0D0D0D0D002 /* DanfeMapView.swift in Sources */,
 				E1E1E1E1E1E1E1E1E1E1E102 /* PlacesQuizView.swift in Sources */,
 				F2F2F2F2F2F2F2F2F2F2F2F202 /* ParentDashboardView.swift in Sources */,
+				F7F7F7F7F7F7F7F7F7F7F702 /* PremiumPaywall.swift in Sources */,
+				F8F8F8F8F8F8F8F8F8F8F802 /* TalkToSugaView.swift in Sources */,
+				F8F8F8F8F8F8F8F8F8F8F804 /* DevanagariStrokes.swift in Sources */,
+				F8F8F8F8F8F8F8F8F8F8F806 /* SharePlayGames.swift in Sources */,
+				FA0000000000000000000002 /* HouseHuntView.swift in Sources */,
+				FA0000000000000000000004 /* SigLIP2Image.mlpackage in Sources */,
+				F8F8F8F8F8F8F8F8F8F8F808 /* WidgetSharedStore.swift in Sources */,
 				C1C1C1C1C1C1C1C1C1C1C102 /* ChessEngine.swift in Sources */,
 				C2C2C2C2C2C2C2C2C2C2C202 /* FriendGamesAPI.swift in Sources */,
 				C3C3C3C3C3C3C3C3C3C3C302 /* FriendGamesView.swift in Sources */,
@@ -341,6 +454,15 @@
 				C7C7C7C7C7C7C7C7C7C7C7C702 /* ChessSoloView.swift in Sources */,
 				CBCBCBCBCBCBCBCBCBCBCBCB02 /* ChessThemes.swift in Sources */,
 				CCCCCCCCCCCCCCCCCCCCCC02 /* ChessMusic.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F9F9F9F9F9F9F9F9F9F9F921 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F9F9F9F9F9F9F9F9F9F9F902 /* GharWidget.swift in Sources */,
+				F9F9F9F9F9F9F9F9F9F9F903 /* WidgetSharedStore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -431,7 +553,7 @@
 				CLANG_WARN_SUSPICIOUS_MOVE = YES;
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
-				COPY_PHASE_STRIP = YES;
+				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = 369GG8SZ82;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -462,11 +584,12 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = Ghar.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 18;
+				CURRENT_PROJECT_VERSION = 22;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = Ghar;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.education";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Ghar uses the camera only when you tap in Bhunte's House Hunt to recognize everyday objects and colors in Nepali. All recognition runs 100% on-device; no photos or videos are ever saved or sent off your iPhone.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Record your voice for mission proof, and to practice saying Nepali words out loud. Audio never leaves this iPhone.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -477,7 +600,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.sompyakurel.Ghar;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -494,11 +617,12 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = Ghar.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 18;
+				CURRENT_PROJECT_VERSION = 22;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = Ghar;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.education";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Ghar uses the camera only when you tap in Bhunte's House Hunt to recognize everyday objects and colors in Nepali. All recognition runs 100% on-device; no photos or videos are ever saved or sent off your iPhone.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Record your voice for mission proof, and to practice saying Nepali words out loud. Audio never leaves this iPhone.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -509,9 +633,61 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.sompyakurel.Ghar;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		F9F9F9F9F9F9F9F9F9F9F931 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = GharWidget/GharWidget.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 22;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = GharWidget/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.2;
+				PRODUCT_BUNDLE_IDENTIFIER = com.sompyakurel.Ghar.GharWidget;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		F9F9F9F9F9F9F9F9F9F9F932 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = GharWidget/GharWidget.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 22;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = GharWidget/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.2;
+				PRODUCT_BUNDLE_IDENTIFIER = com.sompyakurel.Ghar.GharWidget;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -535,6 +711,15 @@
 			buildConfigurations = (
 				DEDEDEDEDEDEDEDEDEDEDEDE /* Debug */,
 				F0F0F0F0F0F0F0F0F0F0F0F0 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F9F9F9F9F9F9F9F9F9F9F930 /* Build configuration list for PBXNativeTarget "GharWidgetExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F9F9F9F9F9F9F9F9F9F9F931 /* Debug */,
+				F9F9F9F9F9F9F9F9F9F9F932 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

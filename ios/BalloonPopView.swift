@@ -8,34 +8,16 @@ import AVFoundation
 enum PopSound {
     private static var engine: AVAudioEngine?
     private static var player: AVAudioPlayerNode?
+    private static var observersInstalled = false
     private static let lock = NSLock()
-
-    private static func setupIfNeeded() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard engine == nil else { return }
-        let e = AVAudioEngine()
-        let p = AVAudioPlayerNode()
-        e.attach(p)
-        // Explicit mono format: the scheduled buffer is mono, and the
-        // mixer must agree on the channel count or it throws.
-        let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
-        e.connect(p, to: e.mainMixerNode, format: format)
-        try? e.start()
-        engine = e
-        player = p
-    }
-
-    static func play() {
-        setupIfNeeded()
-        guard let player else { return }
+    private static let cachedBuffer: AVAudioPCMBuffer? = {
         let sampleRate = 44100.0
         let duration = 0.14
         let frames = Int(sampleRate * duration)
         guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else { return }
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else { return nil }
         buffer.frameLength = AVAudioFrameCount(frames)
-        let data = buffer.floatChannelData![0]
+        guard let data = buffer.floatChannelData?[0] else { return nil }
         for i in 0..<frames {
             let t = Double(i) / sampleRate
             let p = t / duration
@@ -46,10 +28,70 @@ enum PopSound {
             let click = p < 0.08 ? (Double.random(in: -1...1) * (1 - p / 0.08)) : 0
             data[i] = Float((sin(2 * .pi * freq * t) * env * 0.7) + click * 0.25)
         }
-        player.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
-        if !player.isPlaying { player.play() }
+        return buffer
+    }()
+
+    private static func resetEngineLocked() {
+        player?.stop()
+        engine?.stop()
+        engine = nil
+        player = nil
+    }
+
+    private static func installObserversLocked() {
+        guard !observersInstalled else { return }
+        observersInstalled = true
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { _ in
+            lock.lock()
+            resetEngineLocked()
+            lock.unlock()
+        }
+        nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: nil) { _ in
+            lock.lock()
+            resetEngineLocked()
+            lock.unlock()
+        }
+    }
+
+    private static func ensureRunningLocked() -> AVAudioPlayerNode? {
+        installObserversLocked()
+        if let e = engine, let p = player {
+            if !e.isRunning {
+                do {
+                    try e.start()
+                } catch {
+                    resetEngineLocked()
+                }
+            }
+            if let e = engine, e.isRunning { return p }
+        }
+        let e = AVAudioEngine()
+        let p = AVAudioPlayerNode()
+        e.attach(p)
+        // Explicit mono format: the scheduled buffer is mono, and the
+        // mixer must agree on the channel count or it throws.
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1) else { return nil }
+        e.connect(p, to: e.mainMixerNode, format: format)
+        do {
+            try e.start()
+            engine = e
+            player = p
+            return p
+        } catch {
+            return nil
+        }
+    }
+
+    static func play() {
         // a physical pop feel to go with the sound
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        guard let buffer = cachedBuffer else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let p = ensureRunningLocked(), let e = engine, e.isRunning else { return }
+        p.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
+        if !p.isPlaying { p.play() }
     }
 }
 
@@ -110,6 +152,22 @@ struct BalloonPopView: View {
     @State private var audioPlayer: AVPlayer?
     @State private var tickTimer: Timer?
     @State private var secondTimer: Timer?
+    @AppStorage("ghar.balloon.audioOnly") private var audioOnly = false
+    @State private var combo = 0
+    @State private var comboBanner: String?
+    @State private var penaltyGen = 0
+
+    private static let imageCache = NSCache<NSString, UIImage>()
+
+    private static func cachedWordImage(for imagePath: String) -> UIImage? {
+        let key = imagePath as NSString
+        if let hit = imageCache.object(forKey: key) { return hit }
+        guard let url = URL(string: GharAPI.baseURLString + imagePath),
+              url.isFileURL,
+              let img = UIImage(contentsOfFile: url.path) else { return nil }
+        imageCache.setObject(img, forKey: key)
+        return img
+    }
 
     private let roundSeconds = 60
     private let xpPerPop = 2
@@ -137,10 +195,10 @@ struct BalloonPopView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { stopTimers(); dismiss() }
+                    Button("Close") { stopTimers(); audioPlayer?.pause(); dismiss() }
                 }
             }
-            .onDisappear { stopTimers() }
+            .onDisappear { stopTimers(); audioPlayer?.pause() }
         }
     }
 
@@ -162,6 +220,9 @@ struct BalloonPopView: View {
             Text("Wrong pops cost 3 seconds! ⏱")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+            Toggle("🎧 Audio-Only Immersion (hide word hint)", isOn: $audioOnly)
+                .font(.subheadline)
+                .padding(.horizontal, 24)
             if bestScore > 0 {
                 Text("Best: \(bestScore) pops")
                     .font(.headline)
@@ -194,10 +255,19 @@ struct BalloonPopView: View {
                             .position(x: p.x * geo.size.width,
                                       y: p.y * geo.size.height)
                     }
+                    if let comboBanner {
+                        Text(comboBanner)
+                            .font(.title3.bold())
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial)
+                            .clipShape(Capsule())
+                            .foregroundStyle(.orange)
+                            .position(x: geo.size.width / 2, y: 36)
+                            .allowsHitTesting(false)
+                            .transition(.scale.combined(with: .opacity))
+                    }
                 }
-                // Flatten the playfield into one layer — much cheaper to
-                // re-render every frame than dozens of separate views.
-                .drawingGroup()
             }
             replayRow
         }
@@ -209,9 +279,9 @@ struct BalloonPopView: View {
                 .font(.title2).bold()
             Spacer()
             if let t = target {
-                Text("Pop: \(t.devanagari)")
+                Text(audioOnly ? "🎧 Listen & Pop!" : "Pop: \(t.devanagari)")
                     .font(.headline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(audioOnly ? .orange : .secondary)
             }
             Spacer()
             Text("⏱ \(timeLeft)")
@@ -308,28 +378,37 @@ struct BalloonPopView: View {
 
     @ViewBuilder
     private func balloonPicture(_ word: Word) -> some View {
-        if let imagePath = word.image,
-           let url = URL(string: GharAPI.baseURLString + imagePath) {
-            AsyncImage(url: url) { phase in
-                if case .success(let image) = phase {
-                    image.resizable().scaledToFill()
-                } else {
-                    // Still loading or failed — the devanagari below
-                    // always identifies the balloon, so this stays empty.
-                    Color.clear
+        if let imagePath = word.image {
+            if let uiImage = Self.cachedWordImage(for: imagePath) {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 48, height: 48)
+                    .clipShape(Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.7), lineWidth: 2))
+            } else if let url = URL(string: GharAPI.baseURLString + imagePath) {
+                AsyncImage(url: url) { phase in
+                    if case .success(let image) = phase {
+                        image.resizable().scaledToFill()
+                    } else {
+                        Color.clear
+                    }
                 }
+                .frame(width: 48, height: 48)
+                .clipShape(Circle())
+                .overlay(Circle().stroke(.white.opacity(0.7), lineWidth: 2))
             }
-            .frame(width: 48, height: 48)
-            .clipShape(Circle())
-            .overlay(Circle().stroke(.white.opacity(0.7), lineWidth: 2))
         }
     }
 
     // MARK: - Game logic
 
     private func startGame() {
+        guard !playable.isEmpty else { return }
         score = 0
         xpEarned = 0
+        combo = 0
+        comboBanner = nil
         // First 3 games of the day pay XP; later games are just for fun.
         // (A started game counts toward the 3, so quitting mid-game
         // doesn't let the cap be dodged.) The slot is claimed in
@@ -340,12 +419,13 @@ struct BalloonPopView: View {
         balloons = []
         for _ in 0..<4 { spawnBalloon(initial: true) }
         phase = .playing
-        newTarget()
         startTimers()
+        newTarget()
     }
 
     private func endGame() {
         stopTimers()
+        audioPlayer?.pause()
         if score > bestScore { bestScore = score }
         // Record the per-pop XP against the shared daily cap, so the
         // web sees what this game paid (audit #7). The XP is already
@@ -381,7 +461,16 @@ struct BalloonPopView: View {
 
     private func playTarget() {
         guard let t = target else { return }
-        if t.hasAudio == true, let url = URL(string: GharAPI.baseURLString + t.audioUrl) {
+        let base = GharAPI.baseURLString.hasSuffix("/")
+            ? String(GharAPI.baseURLString.dropLast())
+            : GharAPI.baseURLString
+        let path = t.audioUrl.hasPrefix("/") ? t.audioUrl : "/" + t.audioUrl
+        if (t.hasAudio ?? true), !t.audioUrl.isEmpty,
+           let url = URL(string: base + path),
+           (!url.isFileURL || FileManager.default.fileExists(atPath: url.path)) {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default)
+            try? session.setActive(true)
             audioPlayer?.pause() // fast pops: don't stack word clips
             audioPlayer = AVPlayer(url: url)
             audioPlayer?.play()
@@ -409,12 +498,18 @@ struct BalloonPopView: View {
             // POP!
             popBalloon(at: i)
         } else {
-            // Wrong one: -3 seconds, and the current target now pays
-            // half XP. Mashing every balloon has to LOSE, not win.
+            // Wrong one: buzz + haptic vibration, -3 seconds, and half XP.
+            QuizBuzz.play()
             targetMissed = true
+            combo = 0
+            QuizMissed.noteMiss(t.id)
             timeLeft = max(0, timeLeft - 3)
             penaltyFlash = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { penaltyFlash = false }
+            penaltyGen += 1
+            let pGen = penaltyGen
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                if penaltyGen == pGen { penaltyFlash = false }
+            }
             if timeLeft <= 0 { endGame(); return }
             // wobble it
             balloons[i].wobbling = true
@@ -441,6 +536,22 @@ struct BalloonPopView: View {
             ))
         }
         score += 1
+        if !targetMissed {
+            combo += 1
+            QuizMissed.noteMastered(balloon.word.id)
+            if combo == 3 || combo == 5 || (combo >= 8 && combo % 3 == 2) {
+                let praise = combo >= 8 ? "🏆 गजब! \(combo)×"
+                    : combo >= 5 ? "⭐ अति राम्रो! \(combo)×"
+                    : "🔥 स्याबास! \(combo)×"
+                withAnimation(.spring(response: 0.3)) { comboBanner = praise }
+                let captured = combo
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    if combo == captured {
+                        withAnimation(.easeOut(duration: 0.25)) { comboBanner = nil }
+                    }
+                }
+            }
+        }
         let xp = gamePaid ? (targetMissed ? 1 : xpPerPop) : 0
         xpEarned += xp
         totalXP += xp
@@ -453,8 +564,8 @@ struct BalloonPopView: View {
 
     private func startTimers() {
         stopTimers()
-        // 10fps is plenty for slow-floating balloons — 20fps just burned CPU.
-        tickTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in tick() }
+        // Smooth 60fps balloon & particle motion (cached UIImages + no drawingGroup).
+        tickTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { _ in tick() }
         secondTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
             timeLeft -= 1
             // Haven't popped it? The word repeats itself every 6 seconds
@@ -475,7 +586,7 @@ struct BalloonPopView: View {
 
     private func tick() {
         guard phase == .playing else { return }
-        let dt = 0.1
+        let dt = 1.0 / 60.0
         // float balloons up
         for i in balloons.indices {
             balloons[i].y -= balloons[i].speed * dt

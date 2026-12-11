@@ -32,24 +32,34 @@ enum DeckIntro {
     /// session greets again. (Was UserDefaults once-ever; Som wants it
     /// on every app reload, 2026-10-19.)
     private static var playedThisLaunch: Set<String> = []
+    private static var pendingPlayWork: DispatchWorkItem?
+
+    static func stop() {
+        pendingPlayWork?.cancel()
+        pendingPlayWork = nil
+        player?.pause()
+        player = nil
+    }
 
     static func play(for deckID: String) {
         guard !playedThisLaunch.contains(deckID) else { return }
         playedThisLaunch.insert(deckID)
+        stop()
         if let file = intros[deckID] {
             guard let url = URL(string: GharAPI.baseURLString + "/audio/nepal-v1/" + file) else { return }
-            player?.pause()
             player = AVPlayer(url: url)
             // Small delay so it doesn't clash with the navigation animation.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                player?.play()
-            }
+            let work = DispatchWorkItem { player?.play() }
+            pendingPlayWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
         } else if let fallback = ttsFallbacks[deckID] {
             // No recorded clip for this deck — speak the greeting
             // via TTS instead of opening in silence (audit R12).
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            let work = DispatchWorkItem {
                 NepaliSpeaker.say(nepali: fallback.ne, romanized: fallback.ro)
             }
+            pendingPlayWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
         }
     }
 }
@@ -61,7 +71,8 @@ enum DeckIntro {
 /// Tap-to-talk, never autoplay: the kid taps Bhunte to hear him.
 /// Teen decks get NO Bhunte voice (Prakash's territory, 2026-11-07).
 enum BhunteGuide {
-    private static var player: AVPlayer?
+    private static var audioPlayer: AVAudioPlayer?
+    private static var streamPlayer: AVPlayer?
     private static let site = "https://gharlearn.com/assets/audio/bhunte/"
 
     /// The motivation-bar bubble line, by progress — exactly the
@@ -95,13 +106,21 @@ enum BhunteGuide {
         play(clip: allDone ? "guide_next_certificate.m4a" : "deck_complete.m4a")
     }
 
-    /// Arrival guide ("...now let's move to {deck}!") — played once
-    /// when arriving at a deck via "Next lesson". Teen decks stay
-    /// silent, like completion (audit #25): the arrival guide is
-    /// Bhunte's voice, and teen decks get no Bhunte voice.
+    /// Next-lesson guide ("You've completed this lesson! Now let's move
+    /// to {deck}!"). Callers already gate on `!isTeenDeck(completedDeckID)`
+    /// so teen deck completions stay silent, while completing the final
+    /// non-teen deck cleanly guides into the next deck (all 22 clips exist).
     static func speakArrival(deckID: String) {
-        guard !isTeenDeck(deckID) else { return }
         play(clip: "guide_next_\(deckID).m4a")
+    }
+
+    /// Stop any in-flight Bhunte guidance clip so overlapping transitions
+    /// never talk over each other.
+    static func stop() {
+        audioPlayer?.stop()
+        audioPlayer = nil
+        streamPlayer?.pause()
+        streamPlayer = nil
     }
 
     /// A deck is a teen deck (no Bhunte voice) if it carries a teen
@@ -111,10 +130,26 @@ enum BhunteGuide {
     }
 
     private static func play(clip: String) {
+        // Make sure the session is set for playback (QuizDing does the
+        // same) so guide clips are always audible.
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch { /* still try to play */ }
+        stop()
+        // Prefer the bundled local clip (instant, 100% offline-proof);
+        // fall back to gharlearn.com streaming only if missing locally.
+        if let localURL = Bundle.main.resourceURL?.appendingPathComponent("Content/audio/bhunte/\(clip)"),
+           FileManager.default.fileExists(atPath: localURL.path),
+           let localPlayer = try? AVAudioPlayer(contentsOf: localURL) {
+            localPlayer.prepareToPlay()
+            audioPlayer = localPlayer
+            localPlayer.play()
+            return
+        }
         guard let url = URL(string: site + clip) else { return }
-        player?.pause()
-        player = AVPlayer(url: url)
-        player?.play()
+        streamPlayer = AVPlayer(url: url)
+        streamPlayer?.play()
     }
 }
 
@@ -161,434 +196,6 @@ enum WrongAnswerFeedback {
             return
         }
         NepaliSpeaker.say(nepali: "भएन, फेरि प्रयास गर", romanized: "bhayena, pheri prayas gara")
-    }
-}
-
-/// The $7.99 one-time unlock, via StoreKit 2. No account, no login — the
-/// purchase lives on the family's Apple ID. Apple handles payment, receipts,
-/// and Restore Purchases. We collect nothing: COPPA-safe by construction.
-///
-/// - StoreKit 2 (iOS 15+) is async/await, no delegates.
-/// - Non-consumable = buy once, keep forever.
-/// - `Transaction.currentEntitlements` is checked at launch, so a reinstall
-///   or a new device on the same Apple ID restores silently.
-/// - Views gate on `@AppStorage("ghar.premium.unlocked")` (same key, same
-///   pattern as `ghar.xp.total`) — when this manager flips it, every view
-///   re-renders.
-@MainActor
-final class PremiumManager: ObservableObject {
-    static let shared = PremiumManager()
-    static let productID = "com.sompyakurel.Ghar.unlock_all"
-    static let unlockedKey = "ghar.premium.unlocked"
-
-    @AppStorage(unlockedKey) var isUnlocked = false
-    @Published var product: Product?
-    @Published var isPurchasing = false
-    @Published var errorMessage: String?
-
-    /// Keeps the Transaction.updates listener alive for the app's
-    /// whole life (this manager is a singleton, so it never cancels).
-    private var transactionListener: Task<Void, Never>?
-
-    private init() {
-        // TestFlight = testing: everything unlocked automatically so
-        // testers never hit a lock. App Store builds use the real paywall.
-        // DEBUG builds only: App Review installs carry a sandbox receipt
-        // too, so in release builds this auto-unlock hid the purchase
-        // from the reviewer (Guideline 2.1(b), Nov 2026).
-#if DEBUG
-        if Self.isTestFlight {
-            isUnlocked = true
-        }
-#endif
-        // Unlock the moment a transaction lands OUTSIDE the purchase
-        // sheet — a parent approving Ask to Buy, a buy finished on
-        // another device. Without this listener the app only learns
-        // about those at the next cold launch (checkEntitlements),
-        // and the compiler warns about exactly that gap.
-        transactionListener = Task { [weak self] in
-            for await result in Transaction.updates {
-                guard case .verified(let t) = result,
-                      t.productID == Self.productID else { continue }
-                if t.revocationDate != nil {
-                    self?.isUnlocked = false // refunded / revoked
-                } else {
-                    self?.isUnlocked = true
-                    await self?.claim(jws: result.jwsRepresentation)
-                }
-                await t.finish()
-            }
-        }
-        Task { await loadProduct(); await checkEntitlements() }
-    }
-
-    /// True when running as a TestFlight build (sandbox receipt).
-    static var isTestFlight: Bool {
-        Bundle.main.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt"
-    }
-
-    func loadProduct() async {
-        do {
-            let products = try await Product.products(for: [Self.productID])
-            product = products.first
-        } catch {
-            // Not in App Store Connect yet, or offline — paywall still
-            // shows; purchase just waits for the product to load.
-        }
-    }
-
-    /// If this Apple ID already owns the unlock, flip the flag silently.
-    func checkEntitlements() async {
-        for await result in Transaction.currentEntitlements {
-            guard case .verified(let t) = result else { continue }
-            if t.productID == Self.productID {
-                isUnlocked = true
-                await claim(jws: result.jwsRepresentation)
-                return
-            }
-        }
-    }
-
-    /// True when this Apple ID currently owns the unlock through
-    /// StoreKit (a live, unrevoked transaction). False when it does
-    /// not. Used by AuthService.refreshMe: a Stripe refund sets the
-    /// server's unlock to false, but the app must not clear the flag
-    /// while the Apple ID still owns the purchase (Gemini audit #2).
-    /// A revoked transaction counts as not owning it.
-    func hasAppleEntitlement() async -> Bool {
-        for await result in Transaction.currentEntitlements {
-            guard case .verified(let t) = result else { continue }
-            if t.productID == Self.productID && t.revocationDate == nil {
-                return true
-            }
-        }
-        return false
-    }
-
-    // MARK: - Apple claim (Phase 4)
-
-    /// Claim one verified transaction on our server (POST
-    /// /accounts/apple-claim) so the $7.99 also unlocks the website —
-    /// buy on either side, unlocked on both after sign-in. Needs a
-    /// parent sign-in; when signed out the claim is skipped and retried
-    /// at the next entitlement check while signed in. The server
-    /// verifies the JWS itself and is idempotent on the original
-    /// transaction id, so re-claiming is harmless.
-    func claim(jws: String) async {
-        guard AuthService.shared.isSignedIn else { return }
-        guard let body = try? JSONSerialization.data(
-            withJSONObject: ["signedTransactionInfo": jws]) else { return }
-        do {
-            _ = try await AuthService.shared.authorizedData(
-                path: "/accounts/apple-claim", method: "POST", jsonBody: body)
-        } catch {
-            // 409 = this purchase already belongs to another family:
-            // say so plainly. Anything else is transient (offline, a
-            // hiccup) and retries at the next entitlement check.
-            if let authError = error as? AuthError,
-               case .server(let detail) = authError,
-               detail.contains("another family") {
-                errorMessage = detail
-            }
-        }
-    }
-
-    /// Claim the current entitlement (if any) on the server. Called
-    /// after sign-in and on launch, so a purchase made while signed out
-    /// still links once the parent signs in.
-    func claimAppleUnlock() async {
-        guard AuthService.shared.isSignedIn else { return }
-        for await result in Transaction.currentEntitlements {
-            guard case .verified(let t) = result,
-                  t.productID == Self.productID else { continue }
-            await claim(jws: result.jwsRepresentation)
-            return
-        }
-    }
-
-    func purchase() async {
-        guard let product else {
-            errorMessage = "Couldn't reach the App Store. Check your connection and try again."
-            return
-        }
-        isPurchasing = true
-        defer { isPurchasing = false }
-        do {
-            // appAccountToken (Phase 4): one stable UUID per device, kept
-            // in the Keychain, so Apple — and our server, which records
-            // it on claim — can tie this purchase to the signed-in family.
-            let result = try await product.purchase(options: [.appAccountToken(KeychainStore.appAccountToken())])
-            switch result {
-            case .success(let verification):
-                switch verification {
-                case .verified(let transaction):
-                    isUnlocked = true
-                    await claim(jws: verification.jwsRepresentation)
-                    await transaction.finish()
-                case .unverified:
-                    errorMessage = "Purchase couldn't be verified. Try Restore Purchases."
-                }
-            case .userCancelled:
-                break // Tapped away — no error, no nag.
-            case .pending:
-                errorMessage = "Waiting on a parent's approval (Ask to Buy)."
-            @unknown default:
-                break
-            }
-        } catch {
-            errorMessage = "Purchase failed. Please try again."
-        }
-    }
-
-    func restore() async {
-        isPurchasing = true
-        defer { isPurchasing = false }
-        do {
-            try await AppStore.sync()
-            await checkEntitlements()
-            if !isUnlocked {
-                errorMessage = "No purchase found on this Apple ID."
-            }
-        } catch {
-            errorMessage = "Restore failed. Check your connection."
-        }
-    }
-}
-
-/// The $7.99 one-time unlock sheet. Opens from any locked content, and once
-/// (celebratory) when the kid finishes everything free.
-struct PaywallView: View {
-    @ObservedObject var premium = PremiumManager.shared
-    @Environment(\.dismiss) private var dismiss
-    @State private var showingGiftSheet = false
-    @State private var showingGate = false
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 20) {
-                    Text("\u{1F513}")
-                        .font(.system(size: 64))
-                    Text("Unlock Everything!")
-                        .font(.largeTitle).bold()
-                    Text("One payment of $7.99. Yours forever. No subscription.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-
-                    VStack(alignment: .leading, spacing: 12) {
-                        unlockRow("\u{270D}\u{FE0F}", "Writing practice", "Trace & write every letter + your name")
-                        unlockRow("\u{1F3AE}", "Unlimited quizzes", "As many questions as you want")
-                        unlockRow("\u{1F6A9}", "All missions", "Real-world missions with the family")
-                        unlockRow("\u{1F3A8}", "Every decoration", "Fill your Ghar — festivals, animals & more")
-                        unlockRow("\u{1F3D4}\u{FE0F}", "Festivals & conversations", "Tihar, colors, chats & beyond")
-                    }
-                    .padding()
-                    .background(Color(.systemGroupedBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
-
-                    if let product = premium.product {
-                        Button {
-                            showingGate = true
-                        } label: {
-                            if premium.isPurchasing {
-                                ProgressView().tint(.white)
-                            } else {
-                                Text("Unlock for \(product.displayPrice)").bold()
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .disabled(premium.isPurchasing)
-                    } else {
-                        Text("Connect to the internet to unlock.")
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if let err = premium.errorMessage {
-                        Text(err)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                            .multilineTextAlignment(.center)
-                    }
-
-                    Button("Restore Purchases") {
-                        Task { await premium.restore() }
-                    }
-                    .font(.subheadline)
-
-                    // Gift Ghar: the kid asks a grown-up to gift Premium.
-                    // Share sheet with a pre-written message — the grown-up
-                    // buys the $7.99 unlock (or it's shared via Family Sharing).
-                    Button {
-                        showingGiftSheet = true
-                    } label: {
-                        Label("Gift Ghar", systemImage: "gift.fill")
-                    }
-                    .font(.subheadline)
-                    .sheet(isPresented: $showingGiftSheet) {
-                        GiftGharSheet()
-                    }
-
-                    Text("Payment is handled securely by Apple. No account needed.")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .multilineTextAlignment(.center)
-                }
-                .padding()
-            }
-            .navigationTitle("Ghar Premium")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { dismiss() }
-                }
-            }
-            .sheet(isPresented: $showingGate) {
-                ParentalGateView {
-                    Task { await premium.purchase() }
-                }
-            }
-            .onChange(of: premium.isUnlocked) { _, unlocked in
-                if unlocked { dismiss() }
-            }
-        }
-    }
-
-    private func unlockRow(_ emoji: String, _ title: String, _ sub: String) -> some View {
-        HStack(spacing: 12) {
-            Text(emoji).font(.title2)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.headline)
-                Text(sub).font(.subheadline).foregroundStyle(.secondary)
-            }
-        }
-    }
-}
-
-/// Parental gate (App Store Guideline 1.3): an adult-level task that must be
-/// completed before the StoreKit purchase can start. A small child tapping
-/// around can't pass it.
-struct ParentalGateView: View {
-    /// Called once the grown-up completes the hold.
-    var onPassed: () -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var progress = 0.0
-    @State private var timer: Timer?
-
-    private let holdSeconds = 2.5
-
-    var body: some View {
-        VStack(spacing: 28) {
-            Spacer()
-            Text("🧑‍🧒").font(.system(size: 72))
-            Text("Grown-ups only")
-                .font(.largeTitle).bold()
-            Text("Only a grown-up can unlock Ghar Premium. Press and hold the button below until it fills up.")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal)
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 18)
-                    .fill(Color(.systemGroupedBackground))
-                GeometryReader { geo in
-                    RoundedRectangle(cornerRadius: 18)
-                        .fill(Color.accentColor)
-                        .frame(width: geo.size.width * max(0, min(1, progress)))
-                }
-                Text(progress >= 1 ? "✓" : "Hold to continue")
-                    .bold()
-                    .frame(maxWidth: .infinity)
-            }
-            .frame(height: 68)
-            .padding(.horizontal, 32)
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in startHold() }
-                    .onEnded { _ in cancelHold() }
-            )
-            .accessibilityLabel("Press and hold to confirm you are a grown-up")
-            Spacer()
-            Text("A purchase never starts without a grown-up's hold.")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-        }
-        .padding()
-        .onDisappear { timer?.invalidate() }
-    }
-
-    private func startHold() {
-        guard timer == nil, progress < 1 else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { t in
-            DispatchQueue.main.async {
-                progress += 0.05 / holdSeconds
-                if progress >= 1 {
-                    t.invalidate()
-                    timer = nil
-                    dismiss()
-                    onPassed()
-                }
-            }
-        }
-    }
-
-    private func cancelHold() {
-        timer?.invalidate()
-        timer = nil
-        if progress < 1 { progress = 0 }
-    }
-}
-
-/// Gift Ghar: the sheet behind the paywall's "Gift Ghar" button.
-/// Pre-written message for a parent/grandparent + system share sheet.
-/// The grown-up buys the $7.99 unlock (or it's already shared with them
-/// via Family Sharing) — no account, no codes, nothing to redeem.
-struct GiftGharSheet: View {
-    @Environment(\.dismiss) private var dismiss
-
-    /// The App Store link, once Ghar is published.
-    /// The live App Store link (set at submission, 2026-10-23).
-    static let appStoreURL = "https://apps.apple.com/app/id6819509554"
-
-    static var giftMessage: String {
-        var msg = "Please gift me Ghar Premium! I want to learn Nepali \u{2014} it's $7.99 one time (no subscription) and unlocks writing practice, quizzes, missions, festivals, and my whole Ghar house. \u{2764}\u{FE0F}"
-        if !appStoreURL.isEmpty {
-            msg += "\n\n" + appStoreURL
-        }
-        return msg
-    }
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 20) {
-                Text("\u{1F381}").font(.system(size: 64))
-                Text("Gift Ghar")
-                    .font(.title2).bold()
-                Text("Send this to a parent or grandparent \u{2014} they'll know what to do!")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                Text(Self.giftMessage)
-                    .font(.body)
-                    .padding()
-                    .background(Color(.systemGroupedBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                ShareLink(item: Self.giftMessage) {
-                    Label("Send gift message", systemImage: "square.and.arrow.up")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                Spacer()
-            }
-            .padding()
-            .navigationTitle("Gift Ghar")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { dismiss() }
-                }
-            }
-        }
     }
 }
 
@@ -654,8 +261,150 @@ enum DeckProgress {
     /// the celebration. Safe to call often (row appear, deck appear /
     /// disappear, after a word plays): only the first call after
     /// completion does anything.
-    static func evaluate(_ deck: Deck) {
-        guard isComplete(deck), !rewarded.contains(deck.id) else { return }
+    /// Last heard-count seen per deck, so evaluate() can tell a fresh
+    /// completion (the count just hit the total) from a deck that was
+    /// already complete. Seeded lazily from the real heard count, so
+    /// opening a long-finished deck doesn't false-fire.
+    private static var lastHeardCount: [String: Int] = [:]
+
+    /// Words heard since the current deck view was opened, per deck,
+    /// plus the decks already celebrated in this session. A deck
+    /// "completes" for the session when every word has been heard since
+    /// the deck was opened — first time or replay — so a replay still
+    /// gets its congratulations + audio. The +25 XP stays once-only.
+    private static var sessionHeard: [String: Set<String>] = [:]
+    private static var sessionCelebrated: Set<String> = []
+    /// Pending deck completion waiting for the final word's audio clip to
+    /// finish playing before announcing `.deckCompleted` (matches website
+    /// deck.html rule: narrator praise never talks over the last word).
+    private static var pendingCompletionDeck: Deck? = nil
+    private static var pendingEndObserver: NSObjectProtocol? = nil
+    private static var pendingFailObserver: NSObjectProtocol? = nil
+    private static var pendingSafetyWork: DispatchWorkItem? = nil
+    private static var pendingBreathWork: DispatchWorkItem? = nil
+
+    /// Call when a deck view appears: start a fresh listening session and
+    /// seed the baseline heard count if unseen so evaluate() never mistakes
+    /// a fresh completion for an already-completed deck.
+    static func beginSession(for deck: Deck) {
+        if lastHeardCount[deck.id] == nil {
+            lastHeardCount[deck.id] = heardCount(in: deck)
+        }
+        sessionHeard[deck.id] = []
+        sessionCelebrated.remove(deck.id)
+    }
+
+    /// Clear in-memory completion tracking when switching learners or signing out.
+    static func resetSessionState() {
+        cancelPendingCompletion()
+        lastHeardCount.removeAll()
+        sessionHeard.removeAll()
+        sessionCelebrated.removeAll()
+    }
+
+    private static func cancelPendingCompletion() {
+        if let obs = pendingEndObserver {
+            NotificationCenter.default.removeObserver(obs)
+            pendingEndObserver = nil
+        }
+        if let obs = pendingFailObserver {
+            NotificationCenter.default.removeObserver(obs)
+            pendingFailObserver = nil
+        }
+        pendingSafetyWork?.cancel()
+        pendingSafetyWork = nil
+        pendingBreathWork?.cancel()
+        pendingBreathWork = nil
+        pendingCompletionDeck = nil
+    }
+
+    /// If a deck just finished and we were waiting for the last word's clip
+    /// to end when the kid tapped `< Back`, flush `.deckCompleted` right now
+    /// so the Lessons screen immediately announces what's next.
+    static func flushPendingCompletionIfNeeded() {
+        guard let deck = pendingCompletionDeck else { return }
+        cancelPendingCompletion()
+        NotificationCenter.default.post(name: .deckCompleted, object: nil,
+                                        userInfo: ["title": deck.title, "deckID": deck.id])
+    }
+
+    private static func scheduleCompletionAnnouncement(
+        for deck: Deck,
+        after playerItem: AVPlayerItem?,
+        fallbackDelay: TimeInterval
+    ) {
+        cancelPendingCompletion()
+        pendingCompletionDeck = deck
+
+        let emitNow: () -> Void = {
+            guard let target = pendingCompletionDeck, target.id == deck.id else { return }
+            cancelPendingCompletion()
+            NotificationCenter.default.post(name: .deckCompleted, object: nil,
+                                            userInfo: ["title": target.title, "deckID": target.id])
+        }
+
+        let finishWithBreath: () -> Void = {
+            guard pendingCompletionDeck?.id == deck.id else { return }
+            if let obs = pendingEndObserver {
+                NotificationCenter.default.removeObserver(obs)
+                pendingEndObserver = nil
+            }
+            if let obs = pendingFailObserver {
+                NotificationCenter.default.removeObserver(obs)
+                pendingFailObserver = nil
+            }
+            pendingSafetyWork?.cancel()
+            pendingSafetyWork = nil
+            let breath = DispatchWorkItem { emitNow() }
+            pendingBreathWork = breath
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: breath)
+        }
+
+        if let item = playerItem {
+            pendingEndObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: item,
+                queue: .main
+            ) { _ in
+                finishWithBreath()
+            }
+            pendingFailObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemFailedToPlayToEndTime,
+                object: item,
+                queue: .main
+            ) { _ in
+                finishWithBreath()
+            }
+            // Safety timer in case the clip stalls or is preempted before ending.
+            let safety = DispatchWorkItem { emitNow() }
+            pendingSafetyWork = safety
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: safety)
+        } else if fallbackDelay > 0 {
+            let safety = DispatchWorkItem { emitNow() }
+            pendingSafetyWork = safety
+            DispatchQueue.main.asyncAfter(deadline: .now() + fallbackDelay, execute: safety)
+        } else {
+            emitNow()
+        }
+    }
+
+    /// Record a word heard in this session. Returns true if this tap
+    /// completed the deck for the session (every word now heard since
+    /// the deck was opened).
+    @discardableResult
+    static func noteHeardInSession(_ id: String, in deck: Deck) -> Bool {
+        var set = sessionHeard[deck.id] ?? []
+        set.insert(id)
+        sessionHeard[deck.id] = set
+        guard !deck.words.isEmpty,
+              deck.words.allSatisfy({ set.contains($0.id) }),
+              !sessionCelebrated.contains(deck.id) else { return false }
+        sessionCelebrated.insert(deck.id)
+        return true
+    }
+
+    private static func grantCompletionReward(for deck: Deck) {
+        guard !rewarded.contains(deck.id) else { return }
         var done = rewarded
         done.insert(deck.id)
         rewarded = done
@@ -674,6 +423,53 @@ enum DeckProgress {
                 UserDefaults.standard.set(data, forKey: ownedKey)
             }
         }
+    }
+
+    /// Unified word-heard entry point for every lesson view (DeckView,
+    /// NumbersView, ColorsView, FestivalView, ConversationsView, TextPackView).
+    /// Captures completion state *before* marking the word heard so finishing
+    /// the last remaining word from a previous session always triggers
+    /// `.deckCompleted` once, and full replays trigger `.deckCompleted` once
+    /// per session — waiting for `playerItem` to finish playing first so the
+    /// narrator never talks over the final word.
+    static func recordHeard(
+        _ id: String,
+        in deck: Deck,
+        after playerItem: AVPlayerItem? = nil,
+        fallbackDelay: TimeInterval = 0
+    ) {
+        guard !deck.words.isEmpty else { return }
+        let wasCompleteBefore = isComplete(deck)
+        markHeard(id)
+        let heardNow = heardCount(in: deck)
+        let isCompleteNow = heardNow >= deck.words.count
+        lastHeardCount[deck.id] = heardNow
+        if isCompleteNow {
+            grantCompletionReward(for: deck)
+        }
+        let sessionDone = noteHeardInSession(id, in: deck)
+        if (!wasCompleteBefore && isCompleteNow) || (wasCompleteBefore && sessionDone) {
+            sessionCelebrated.insert(deck.id)
+            scheduleCompletionAnnouncement(for: deck, after: playerItem, fallbackDelay: fallbackDelay)
+        }
+    }
+
+    static func evaluate(_ deck: Deck) {
+        let total = deck.words.count
+        guard total > 0 else { return }
+        let heard = heardCount(in: deck)
+        // Seed on first sight so a long-finished deck doesn't look
+        // like a fresh completion when its view appears.
+        if lastHeardCount[deck.id] == nil { lastHeardCount[deck.id] = heard }
+        let wasComplete = (lastHeardCount[deck.id] ?? 0) >= total
+        lastHeardCount[deck.id] = heard
+        guard heard >= total else { return }
+        grantCompletionReward(for: deck)
+        // Celebration + congratulations audio: only on a FRESH
+        // completion (the count just hit the total). An already-complete
+        // deck doesn't re-fire on every word tap.
+        guard !wasComplete else { return }
+        sessionCelebrated.insert(deck.id)
         NotificationCenter.default.post(name: .deckCompleted, object: nil,
                                         userInfo: ["title": deck.title, "deckID": deck.id])
     }
@@ -687,13 +483,12 @@ extension Notification.Name {
 /// everything else shows a lock and opens the paywall until premium.
 struct DeckRow: View {
     let deck: Deck
-    /// Reports up to ContentView whether this row's deck is open
-    /// (audit R8): ContentView gates the post-completion guidance
-    /// on it, so it only fires on the Lessons list.
-    @Binding var deckOpen: Bool
+    /// Opens this deck through ContentView's single navigationDestination
+    /// so every lesson (list row, Next Up, Next lesson →) shares one
+    /// source of truth for open state and post-lesson guidance.
+    let onOpen: (Deck) -> Void
     @AppStorage("ghar.premium.unlocked") private var isUnlocked = false
     @State private var showingPaywall = false
-    @State private var showingDeck = false
 
     private var isFree: Bool {
         deck.id == "alphabet" || deck.id == "numbers"
@@ -701,7 +496,7 @@ struct DeckRow: View {
 
     var body: some View {
         Button {
-            if isFree || isUnlocked { showingDeck = true }
+            if isFree || isUnlocked { onOpen(deck) }
             else { showingPaywall = true }
         } label: {
             HStack(spacing: 12) {
@@ -731,13 +526,6 @@ struct DeckRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .navigationDestination(isPresented: $showingDeck) {
-            lessonDestination(for: deck)
-                .onAppear {
-                    DeckIntro.play(for: deck.id)
-                }
-        }
-        .onChange(of: showingDeck) { _, open in deckOpen = open }
         .onAppear { DeckProgress.evaluate(deck) }
         .sheet(isPresented: $showingPaywall) {
             PaywallView()
@@ -758,39 +546,50 @@ enum Streak {
     }
 
     /// Eastern (America/New_York) calendar day, yyyy-MM-dd — the same
-    /// day the server uses for streaks and the daily cap (Phase 7 fix,
-    /// 2026-12-03). The 1.1 spec is "streak days in Eastern time on
-    /// both"; the old version used the device's local timezone, so a
-    /// child in Pacific time could count two local days that were a
-    /// single Eastern day (and the server would disagree). For a
-    /// device already in Eastern time this changes nothing.
+    /// day the server uses for streaks and the daily cap.
     static var todayString: String {
         let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.calendar = Calendar(identifier: .gregorian)
         fmt.timeZone = TimeZone(identifier: "America/New_York")
         fmt.dateFormat = "yyyy-MM-dd"
         return fmt.string(from: Date())
     }
 
-    /// Call when a mission is completed. Grows the streak if yesterday
-    /// was the last active day, resets to 1 if the chain broke, no-ops
-    /// if already counted today.
-    static func recordMissionDone() {
-        let today = todayString
-        let lastDay = UserDefaults.standard.string(forKey: lastDayKey) ?? ""
-        guard lastDay != today else { return }
-        // "Yesterday" in Eastern time too (same Phase 7 fix) — the
-        // old Calendar.current was device-local, which could disagree
-        // with the Eastern todayString above around midnight.
+    static var yesterdayString: String {
         let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.calendar = Calendar(identifier: .gregorian)
         fmt.timeZone = TimeZone(identifier: "America/New_York")
         fmt.dateFormat = "yyyy-MM-dd"
         var easternCalendar = Calendar(identifier: .gregorian)
         easternCalendar.timeZone = TimeZone(identifier: "America/New_York") ?? .current
-        let yesterday = fmt.string(from: easternCalendar.date(byAdding: .day, value: -1, to: Date()) ?? Date())
+        return fmt.string(from: easternCalendar.date(byAdding: .day, value: -1, to: Date()) ?? Date())
+    }
+
+    /// Active streak count for display: returns `count` only if the last
+    /// active day was today or yesterday (Eastern). If 2+ days have passed,
+    /// shows 0 rather than displaying a stale number that suddenly drops to 1
+    /// when the user completes today's task.
+    static var activeCount: Int {
+        let lastDay = UserDefaults.standard.string(forKey: lastDayKey) ?? ""
+        return (lastDay == todayString || lastDay == yesterdayString) ? count : 0
+    }
+
+    /// Call when a mission is completed. Grows the streak if yesterday
+    /// was the last active day, resets to 1 if the chain broke, no-ops
+    /// if already counted today. Triggers an immediate sync + widget update.
+    static func recordMissionDone() {
+        let today = todayString
+        let lastDay = UserDefaults.standard.string(forKey: lastDayKey) ?? ""
+        guard lastDay != today else { return }
+        let yesterday = yesterdayString
         let newCount = (lastDay == yesterday) ? count + 1 : 1
         UserDefaults.standard.set(newCount, forKey: countKey)
         UserDefaults.standard.set(today, forKey: lastDayKey)
         checkMilestones(newCount)
+        WidgetSharedStore.syncFromApp()
+        Task { await SyncEngine.shared.syncNow() }
     }
 
     /// 7-day streak → Flame Diyo. 15-day → Streak Crown. Granted once.
@@ -871,7 +670,9 @@ struct DailyChallenge {
     /// 9 rotating challenges (3 per format), picked by day-of-year.
     /// Mission challenges use the two free missions so everyone can play.
     static func today() -> DailyChallenge {
-        let dayNum = Calendar.current.ordinality(of: .day, in: .year, for: Date()) ?? 1
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "America/New_York") ?? .current
+        let dayNum = cal.ordinality(of: .day, in: .year, for: Date()) ?? 1
         let i = dayNum % 9
         switch i {
         case 0: return DailyChallenge(format: .mission, title: "Mission of the Day",
@@ -959,17 +760,20 @@ struct DogCelebrationView: View {
     let dogName: String
     let onMeetDog: () -> Void
     @State private var showConfetti = false
+    @StateObject private var celebrationBhunte = BhunteRiveDriver()
 
     var body: some View {
         ZStack {
             VStack(spacing: 20) {
                 Text("🎉")
-                    .font(.system(size: 80))
+                    .font(.system(size: 72))
                 Text("Congratulations!")
                     .font(.largeTitle)
                     .bold()
-                SpriteDogView(pose: .idle, wagPhase: 1.2)
-                    .frame(width: 118, height: 168)
+                RiveBhunteView(stage: 0, driver: celebrationBhunte, autoCelebrateOnAppear: true) {
+                    DogBark.play()
+                }
+                .frame(width: 164, height: 164)
                 Text("You unlocked \(dogName)!")
                     .font(.title2)
                     .bold()
@@ -1097,22 +901,42 @@ struct ContentView: View {
     @State private var errorMessage: String?
     @AppStorage("ghar.premium.unlocked") private var isUnlocked = false
     @AppStorage("ghar.missions.completed") private var completedData = Data()
+    @AppStorage("ghar.missions.verified") private var verifiedData = Data()
     @AppStorage("ghar.quiz.freeUsed") private var quizFreeUsed = 0
     @AppStorage("ghar.shop.owned") private var ownedData = Data()
     @AppStorage("ghar.xp.total") private var totalXP = 0
     @AppStorage("ghar.paywall.celebrated") private var paywallCelebrated = false
     @State private var showingCelebratoryPaywall = false
     @State private var showingParents = false
+    // Sign-in from the home page (2026-12-05): the gate + the sign-in
+    // sheet, same gated flow as For Grown-ups — a child tapping the
+    // home-page Sign in button still hits the adult check first.
+    @State private var showingSignInGate = false
+    @State private var showingSignIn = false
     // Lesson order: kid drags decks into their preferred order, persisted.
     @AppStorage("ghar.lessons.order") private var deckOrderData = Data()
     // Next-up guide (Som's pick 2026-10-19, Gurukul-inspired): the card
     // atop the Lessons tab needs deck-level tracing progress.
     @AppStorage("ghar.traced.words") private var nextUpTracedData = Data()
-    @State private var nextUpDeck: Deck?
-    @State private var nextUpDeckShown = false
+    /// Single source of truth for the currently open lesson deck (whether
+    /// opened from a DeckRow, Next Up card, or Celebration's "Next lesson →").
+    /// nil = back on the Lessons list.
+    @State private var activeDeckID: String? = nil
     @State private var nextUpPaywall = false
     // Tab selection: lets the dog celebration deep-link to My Ghar.
     @State private var selectedTab = 0
+    // Add-learner card (2026-12-05): observing AuthService so the card
+    // appears/disappears as the learner list changes. When signed in
+    // with zero learners, the home screen shows an inline card to add
+    // one — first name or nickname — instead of leaving the kid playing
+    // local-only with no sync and no prompt.
+    @ObservedObject private var auth = AuthService.shared
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("ghar.account.childId") private var activeChildId = ""
+    @State private var pendingDuelTurns: [FriendGame] = []
+    @State private var newLearnerName = ""
+    @State private var addingLearner = false
+    @State private var addLearnerError: String?
     /// Deep-link into the Friend Games hub: set when the parent taps a
     /// duel-game notification (PushManager.pendingGameId). ContentView
     /// switches to the Leaderboard tab and pushes FriendGamesView, so
@@ -1133,12 +957,7 @@ struct ContentView: View {
     // .deckCompleted the first time a deck hits 100%; this card +
     // confetti is the +25 XP moment, wherever the kid happens to be.
     @State private var deckCelebration: String? = nil
-    /// Whether a lesson deck is currently open (audit R8 fix).
-    /// Each DeckRow owns its own `showingDeck`, so ContentView
-    /// cannot see it — the rows report it here via a binding, and
-    /// maybeAutoplayJustCompleted() gates on this so the guidance
-    /// only fires on the Lessons list, never over an open deck.
-    @State private var deckOpen = false
+    @State private var deckCelebrationDeckID = ""
     /// The next unfinished deck, for the celebration card's "Next
     /// lesson" button (Bhunte's guidance, 2026-12-03) — nil when
     /// every deck is done, so the button hides.
@@ -1146,12 +965,17 @@ struct ContentView: View {
     /// Arrival guide: the deck id to speak guide_next for when the
     /// "Next lesson" navigation lands — the website's ghar.speakGuide.
     @State private var speakGuideDeckID: String? = nil
+    /// Cancellable work items so fast navigation or back-to-back
+    /// completions never let stale timers cut off or drop guidance audio.
+    @State private var celebrationSpeakWork: DispatchWorkItem? = nil
+    @State private var celebrationDismissWork: DispatchWorkItem? = nil
+    @State private var autoplayGuidanceWork: DispatchWorkItem? = nil
     /// Post-completion home guidance (website, 2026-12-03): when a deck
     /// is completed and the kid comes back to Lessons, Bhunte rewrites
     /// his bubble to "You've completed this lesson! Now let's move to
     /// X!" and auto-plays guide_next for the next deck — the website's
     /// justCompleted flow (ghar.justCompletedId). Set on deck completion,
-    /// cleared once the guidance has played or the kid navigates on.
+    /// cleared once the kid opens a deck or leaves the Lessons tab.
     @State private var justCompletedNextDeckID: String? = nil
     @State private var justCompletedAllDone = false
     @State private var justCompletedDeckID = ""
@@ -1258,30 +1082,30 @@ struct ContentView: View {
         // that wasn't next on screen ('all over the place').
         let decks = decksByTier.flatMap(\.decks)
         guard !decks.isEmpty else { return nil }
-        let idx = decks.firstIndex(where: { $0.id == deckID }) ?? -1
-        if idx >= 0 && idx + 1 < decks.count {
+        if let idx = decks.firstIndex(where: { $0.id == deckID }), idx + 1 < decks.count {
             if let after = decks[(idx + 1)...].first(where: { !DeckProgress.isComplete($0) }) {
                 return after
             }
         }
-        return decks.first(where: { !DeckProgress.isComplete($0) })
+        // Wrap around to the first unfinished deck overall, never
+        // suggesting the deck that was just completed.
+        return decks.first(where: { !DeckProgress.isComplete($0) && $0.id != deckID })
     }
 
+    // Next lesson (2026-12-05): this card is the lesson button only —
+    // the daily challenge is a separate card below, so the two never
+    // fight over one tap. New user → first unfinished deck (alphabet);
+    // returning user → first unfinished deck. Same button, both cases.
     private var nextUpIcon: String {
-        if !Streak.dailyDoneToday { return "⭐" }
         return nextUpDeckProgress == nil ? "🎉" : "✏️"
     }
 
     private var nextUpTitle: String {
-        if !Streak.dailyDoneToday { return "Today's challenge" }
         if let (deck, _) = nextUpDeckProgress { return "Next up: \(deck.title)" }
         return "All caught up!"
     }
 
     private var nextUpSubtitle: String {
-        if !Streak.dailyDoneToday {
-            return "\(DailyChallenge.today().title) — finish for +15 XP"
-        }
         if let (_, remaining) = nextUpDeckProgress {
             return "\(remaining) more to trace"
         }
@@ -1289,17 +1113,42 @@ struct ContentView: View {
     }
 
     private func nextUpTapped() {
-        // Challenge first: it lives on the Missions tab.
-        if !Streak.dailyDoneToday { selectedTab = 1; return }
         // All traced: send them to the Quiz tab.
         guard let (deck, _) = nextUpDeckProgress else { selectedTab = 2; return }
         // Same free/premium gate as DeckRow.
         if deck.id == "alphabet" || deck.id == "numbers" || isUnlocked {
-            nextUpDeck = deck
-            nextUpDeckShown = true
+            openDeck(deck)
         } else {
             nextUpPaywall = true
         }
+    }
+
+    private func cancelPendingGuidanceTimers() {
+        celebrationSpeakWork?.cancel()
+        celebrationSpeakWork = nil
+        celebrationDismissWork?.cancel()
+        celebrationDismissWork = nil
+        autoplayGuidanceWork?.cancel()
+        autoplayGuidanceWork = nil
+    }
+
+    /// Single entry point to open any lesson deck (from a DeckRow, Next Up,
+    /// or the celebration card's "Next lesson →" button). Cancels any stale
+    /// celebration timers and carries over arrival guidance when appropriate.
+    private func openDeck(_ deck: Deck, speakGuide: Bool = false) {
+        cancelPendingGuidanceTimers()
+        deckCelebration = nil
+        deckCelebrationDeckID = ""
+        deckCelebrationNext = nil
+        let matchesPendingNext = (justCompletedDeckID != "" && !justCompletedAutoplayed && justCompletedNextDeckID == deck.id)
+        if speakGuide || matchesPendingNext {
+            speakGuideDeckID = deck.id
+        } else {
+            speakGuideDeckID = nil
+        }
+        clearJustCompleted()
+        selectedTab = 0
+        activeDeckID = deck.id
     }
 
     /// Bhunte the guide — the website's motivation bar, in the app
@@ -1343,9 +1192,11 @@ struct ContentView: View {
         }
     }
 
-    /// Clear the just-completed guidance once it has played or the kid
-    /// has moved on, so the bubble goes back to the progress line.
+    /// Clear the just-completed guidance once the kid moves on, so the
+    /// bubble goes back to the normal progress line.
     private func clearJustCompleted() {
+        autoplayGuidanceWork?.cancel()
+        autoplayGuidanceWork = nil
         justCompletedNextDeckID = nil
         justCompletedAllDone = false
         justCompletedDeckID = ""
@@ -1354,25 +1205,189 @@ struct ContentView: View {
 
     /// Autoplay the just-completed guidance when the kid is back on
     /// Lessons (website rule): fires once per completion, only on the
-    /// Lessons tab, only after the celebration card is gone (so it never
-    /// talks over the congratulations). iOS has no web-style autoplay
-    /// block, so this plays straight away; the "Hear what's next" pill
-    /// in the bubble is the fallback if it somehow doesn't.
+    /// Lessons tab, only when no deck is open (`activeDeckID == nil`),
+    /// and only after the celebration card is gone (so it never talks
+    /// over `deck_complete.m4a`). Keeps the bubble + "Hear what's next"
+    /// pill visible so the kid can see & replay what's next until they
+    /// open a lesson or switch tabs.
     private func maybeAutoplayJustCompleted() {
-        // Only on the Lessons LIST — selectedTab == 0 is also true
-        // while the kid is still inside the finished deck (the deck
-        // is a navigationDestination within the Lessons tab), and
-        // the guidance used to play over the old deck's word list.
-        // deckOpen is reported up from DeckRow (its own showingDeck
-        // is not visible here).
         guard justCompletedDeckID != "", !justCompletedAutoplayed,
-              deckCelebration == nil, selectedTab == 0, !deckOpen else { return }
+              deckCelebration == nil, selectedTab == 0, activeDeckID == nil else { return }
         justCompletedAutoplayed = true
-        playJustCompletedGuidance()
-        // Consume it (website rule): the bubble + guidance are
-        // one-shot. Without this the bubble stayed stale for the
-        // rest of the session (audit R8).
-        clearJustCompleted()
+        BhunteGuide.stop()
+        autoplayGuidanceWork?.cancel()
+        let work = DispatchWorkItem {
+            guard selectedTab == 0, activeDeckID == nil, deckCelebration == nil,
+                  justCompletedDeckID != "" else { return }
+            homeBhunte.celebrate()
+            playJustCompletedGuidance()
+        }
+        autoplayGuidanceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    /// Inline add-learner card: shown at the top of Lessons only when
+    /// the parent is signed in but has no learners yet. First name or
+    /// nickname — this is the child's profile name inside the app (the
+    /// Parent Dashboard, greetings). It is NOT the leaderboard name:
+    /// the leaderboard uses a separate fun nickname the kid picks when
+    /// joining a group, explicitly 'not your real name', so a real
+    /// first name never appears on a shared board. Creating the learner
+    /// here also selects it immediately, so progress syncs from the
+    /// very first lesson instead of staying local-only.
+    /// Sign-in prompt (2026-12-05): when the parent isn't signed in, the
+    /// home page said nothing at all about saving progress — the
+    /// add-learner card only appears once signed in, so a signed-out
+    /// family never saw any prompt and just played local-only. This card
+    /// fills that gap. Its Sign in button opens the parental gate then
+    /// the sign-in screen (same gated flow as For Grown-ups).
+    @ViewBuilder
+    private var signInCard: some View {
+        if !auth.isSignedIn {
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Sign in to save progress")
+                        .font(.headline)
+                    Text("Progress, streaks and games only save with a parent account — otherwise everything stays on this device.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Button("Sign in") { showingSignInGate = true }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var addLearnerCard: some View {
+        if auth.isSignedIn && auth.children.isEmpty {
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Add a learner to save progress")
+                        .font(.headline)
+                    Text("Who's playing? Progress, streaks and games save to their learner — first name or nickname.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    TextField("First name or nickname", text: $newLearnerName)
+                        .autocapitalization(.words)
+                        .disableAutocorrection(true)
+                        .textFieldStyle(.roundedBorder)
+                    if let addLearnerError {
+                        Text(addLearnerError)
+                            .font(.subheadline)
+                            .foregroundStyle(.red)
+                    }
+                    Button("Add learner") {
+                        Task {
+                            let name = newLearnerName.trimmingCharacters(in: .whitespaces)
+                            guard !name.isEmpty else { return }
+                            addingLearner = true
+                            addLearnerError = nil
+                            defer { addingLearner = false }
+                            if let child = await auth.createChild(name: name) {
+                                newLearnerName = ""
+                                await SyncEngine.shared.switchToChild(childId: child.id, name: child.name)
+                            } else {
+                                addLearnerError = auth.errorMessage ?? "Couldn't add that learner — try again."
+                            }
+                        }
+                    }
+                    .disabled(newLearnerName.trimmingCharacters(in: .whitespaces).isEmpty || addingLearner || auth.isLoading)
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    /// Banner at the top of the Homepage whenever a friend game (Chess,
+    /// Bagh-Chal, or any of the 5 duels) is waiting on this learner's move.
+    @ViewBuilder
+    private var pendingDuelsCard: some View {
+        if let first = pendingDuelTurns.first {
+            let count = pendingDuelTurns.count
+            let nick = first.opponent.nickname.isEmpty ? "your friend" : first.opponent.nickname
+            let gameIcon = first.gameID?.icon ?? "⚔️"
+            let gameName = first.gameID?.name ?? "Friend game"
+            Section {
+                Button {
+                    if count == 1 {
+                        PushManager.shared.pendingGameId = first.id
+                    } else {
+                        selectedTab = 4
+                        showFriendGames = true
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack(alignment: .topTrailing) {
+                            Text(gameIcon)
+                                .font(.system(size: 30))
+                                .frame(width: 44, height: 44)
+                                .background(Color.white.opacity(0.22))
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                            Circle()
+                                .fill(Color.yellow)
+                                .frame(width: 11, height: 11)
+                                .overlay(Circle().stroke(Color.orange, lineWidth: 1.5))
+                                .offset(x: 2, y: -2)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(count == 1 ? "Your move vs \(nick)!" : "\(count) games waiting on you!")
+                                .font(.subheadline.weight(.heavy))
+                                .foregroundStyle(.white)
+                            Text(count == 1
+                                 ? "\(gameName) is waiting for your turn"
+                                 : "Latest: \(gameName) vs \(nick)")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.92))
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Text(count == 1 ? "Play →" : "Open →")
+                            .font(.caption.weight(.heavy))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.white)
+                            .clipShape(Capsule())
+                    }
+                    .padding(12)
+                    .background(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.95, green: 0.42, blue: 0.14),
+                                Color(red: 0.88, green: 0.24, blue: 0.24)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                }
+                .buttonStyle(.plain)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                .listRowBackground(Color.clear)
+            }
+        }
+    }
+
+    /// Quietly checks for active friend games where it's this learner's turn.
+    private func refreshPendingDuels() async {
+        guard KeychainStore.loadSessionToken() != nil, !activeChildId.isEmpty else {
+            pendingDuelTurns = []
+            return
+        }
+        do {
+            let all = try await FriendGamesAPI.games(childId: activeChildId)
+            let waiting = all.filter { game in
+                guard game.status == "active" else { return false }
+                if game.kind == .board { return game.myTurn == true }
+                return game.opponentPlayed == true && game.iPlayed != true
+            }.sorted { ($0.updatedAt ?? 0) > ($1.updatedAt ?? 0) }
+            pendingDuelTurns = waiting
+        } catch {
+            // Best-effort badge refresh — never interrupt the home screen on offline launch.
+        }
     }
 
     private var homeMascotSection: some View {
@@ -1387,16 +1402,17 @@ struct ContentView: View {
         let line = completed ?? BhunteGuide.bubbleLine(decksDone: decksDone, totalDecks: totalDecks)
         return Section {
             HStack(alignment: .top, spacing: 14) {
-                RiveBhunteView(stage: dogStage, driver: homeBhunte, onTap: {
+                // Live 3D Rive Puppy Bhunte narrator (matches index.html):
+                // blinks, wags, breathes, and hops on tap to narrate lessons.
+                RiveBhunteView(stage: 0, driver: homeBhunte, onTap: {
                     if completed != nil {
+                        justCompletedAutoplayed = true
                         playJustCompletedGuidance()
-                        clearJustCompleted()
                     } else {
                         BhunteGuide.speakBubble(decksDone: decksDone, totalDecks: totalDecks)
                     }
                 })
-                .frame(width: 96, height: 96)
-                .id(dogStage)
+                .frame(width: 112, height: 112)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(line.ne)
                         .font(.headline)
@@ -1405,12 +1421,11 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                     if completed != nil {
                         // "Hear what's next" pill (website fallback,
-                        // shown while the guidance is pending): one tap
-                        // plays the next-deck guidance, then the bubble
-                        // goes back to the progress line.
+                        // shown while the just-completed bubble is up):
+                        // one tap replays the next-deck guidance.
                         Button("🔊 Hear what's next") {
+                            justCompletedAutoplayed = true
                             playJustCompletedGuidance()
-                            clearJustCompleted()
                         }
                         .font(.caption).bold()
                         .padding(.horizontal, 10)
@@ -1423,15 +1438,28 @@ struct ContentView: View {
                             .font(.caption)
                             .foregroundStyle(.tertiary)
                     }
-                    HStack(spacing: 12) {
-                        Text("⭐ \(totalXP) XP")
-                            .font(.subheadline).bold()
-                        Text("📜 Certificate: \(decksDone) of \(totalDecks) lessons done")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                    NavigationLink {
+                        CertificateView(decks: pack?.decks ?? [])
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 12) {
+                                Text("⭐ \(totalXP) XP")
+                                    .font(.subheadline).bold()
+                                    .foregroundStyle(.primary)
+                                Text("📜 Certificate: \(decksDone) of \(totalDecks) lessons done")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            ProgressView(value: Double(decksDone), total: Double(max(totalDecks, 1)))
+                                .tint(.orange)
+                        }
+                        .contentShape(Rectangle())
                     }
-                    ProgressView(value: Double(decksDone), total: Double(max(totalDecks, 1)))
-                        .tint(.orange)
+                    .buttonStyle(.plain)
                     Text("Earn XP to decorate your house · Complete all lessons for a certificate · Mystery rewards along the way")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1468,31 +1496,151 @@ struct ContentView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .navigationDestination(isPresented: $nextUpDeckShown) {
-            if let deck = nextUpDeck {
-                lessonDestination(for: deck)
-                    .onAppear {
-                        // Arrival guide (Bhunte, 2026-12-03): arriving
-                        // via "Next lesson" speaks guide_next for this
-                        // deck — and skips the generic DeckIntro so
-                        // the two never talk over each other.
-                        if speakGuideDeckID == deck.id {
-                            speakGuideDeckID = nil
-                            BhunteGuide.speakArrival(deckID: deck.id)
-                        } else {
-                            DeckIntro.play(for: deck.id)
-                        }
-                    }
-            }
-        }
         .sheet(isPresented: $nextUpPaywall) { PaywallView() }
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
         .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
     }
 
+    /// Daily challenge card (2026-12-05): split out of the Next-up card
+    /// so the home page has BOTH — a lesson button and a challenge
+    /// button — instead of one button that sometimes goes to the
+    /// challenge and sometimes to the lesson. Only shows while today's
+    /// challenge isn't done yet; once done it disappears and the lesson
+    /// card is the only call to action. Tap goes to the Missions tab,
+    /// where the challenge lives. Purple tint so the two cards read as
+    /// different actions at a glance.
+    @ViewBuilder
+    private var dailyChallengeCard: some View {
+        if !Streak.dailyDoneToday {
+            Button {
+                selectedTab = 1
+            } label: {
+                HStack(spacing: 12) {
+                    Text("⭐").font(.largeTitle)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Today's challenge").font(.headline)
+                        Text("\(DailyChallenge.today().title) — finish for +15 XP").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                }
+                .padding()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 16)
+                        .fill(LinearGradient(colors: [.purple.opacity(0.18), .blue.opacity(0.10)],
+                                             startPoint: .leading, endPoint: .trailing))
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+        }
+    }
+
     /// Which tiers are expanded. Collapsed by default.
     @State private var expandedTiers: Set<String> = []
+    @State private var wodSpeakWord: Word?
+
+    private func recordedWordOfTheDay(in pack: ContentPack) -> Word? {
+        let base = GharAPI.baseURLString.hasSuffix("/")
+            ? String(GharAPI.baseURLString.dropLast())
+            : GharAPI.baseURLString
+        let candidates = pack.decks
+            .filter { $0.id != "alphabet" && $0.id != "lyrics" }
+            .flatMap { $0.words }
+            .filter { w in
+                guard w.hasAudio == true, !w.audioUrl.isEmpty else { return false }
+                let path = w.audioUrl.hasPrefix("/") ? w.audioUrl : "/" + w.audioUrl
+                guard let url = URL(string: base + path) else { return false }
+                return !url.isFileURL || FileManager.default.fileExists(atPath: url.path)
+            }
+        guard !candidates.isEmpty else { return nil }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "America/New_York") ?? .current
+        let day = cal.ordinality(of: .day, in: .year, for: Date()) ?? 1
+        return candidates[day % candidates.count]
+    }
+
+    @ViewBuilder
+    private func wordOfTheDayCard(pack: ContentPack) -> some View {
+        if let word = recordedWordOfTheDay(in: pack) {
+            let streakCount = Streak.activeCount
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("☀️ Word of the Day")
+                        .font(.caption.bold())
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Text("🔥 \(streakCount) \(streakCount == 1 ? "day" : "days")")
+                        .font(.caption.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.orange.opacity(0.18))
+                        .foregroundStyle(.orange)
+                        .clipShape(Capsule())
+                }
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(word.devanagari)
+                            .font(.title2.bold())
+                        Text("\(word.romanized) · \(word.english)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        DuelAudio.play(audioUrl: word.audioUrl)
+                    } label: {
+                        Image(systemName: "speaker.wave.2.fill")
+                            .font(.headline)
+                            .padding(10)
+                            .background(Color.orange.opacity(0.18))
+                            .foregroundStyle(.orange)
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        wodSpeakWord = word
+                    } label: {
+                        Label("Say it", systemImage: "mic.fill")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(Color.green.opacity(0.18))
+                            .foregroundStyle(.green)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(LinearGradient(colors: [.orange.opacity(0.16), .yellow.opacity(0.08)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(Color.orange.opacity(0.25), lineWidth: 1)
+            )
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 8, trailing: 16))
+            .onAppear {
+                WidgetSharedStore.syncFromApp(wordOfTheDay: (word.devanagari, word.romanized, word.english))
+            }
+            .sheet(item: $wodSpeakWord) { w in
+                SpeakCheckView(word: w)
+            }
+        }
+    }
 
     private func tierBinding(for tier: String) -> Binding<Bool> {
         Binding(
@@ -1593,11 +1741,17 @@ struct ContentView: View {
                     // --- Tab 1: Lessons (collapsible difficulty tiers) ---
                     NavigationStack {
                         List {
+                            signInCard
+                            addLearnerCard
+                            pendingDuelsCard
                             homeMascotSection
                             // The next-up guide: one clear "do this next"
-                            // card above the tiers (challenge, then the
-                            // first unfinished tracing deck, then quizzes).
+                            // card above the tiers — the next lesson.
+                            // The daily challenge is its own card below,
+                            // so both are one tap away.
                             nextUpCard
+                            dailyChallengeCard
+                            wordOfTheDayCard(pack: pack)
                             // Danfe's Map (Phase 5.4): its own section,
                             // not tucked inside a tier. The map gates
                             // itself — Kathmandu + Pokhara are free, the
@@ -1618,10 +1772,11 @@ struct ContentView: View {
                             } header: {
                                 Text("Explore")
                             }
-                            ForEach(decksByTier, id: \.tier) { section in
+                            Section {
+                                ForEach(decksByTier, id: \.tier) { section in
                                 DisclosureGroup(isExpanded: tierBinding(for: section.tier)) {
                                     ForEach(section.decks) { deck in
-                                        DeckRow(deck: deck, deckOpen: $deckOpen)
+                                        DeckRow(deck: deck) { openDeck($0) }
                                     }
                                     .onMove { source, dest in
                                         moveDeck(in: section.tier, from: source, to: dest)
@@ -1661,9 +1816,37 @@ struct ContentView: View {
                                 } label: {
                                     tierHeader(tier: section.tier, title: section.title)
                                 }
+                                }
+                            } header: {
+                                Text("Lessons")
                             }
                         }
                         .navigationTitle("Ghar 🇳🇵")
+                        .navigationDestination(item: $activeDeckID) { deckID in
+                            if let deck = pack.decks.first(where: { $0.id == deckID }) {
+                                lessonDestination(for: deck)
+                                    .id(deck.id)
+                                    .task(id: deck.id) {
+                                        // Arrival guide ("You've completed this
+                                        // lesson! Now let's move to {deck}!"):
+                                        // `.task(id: deck.id)` runs EVERY time
+                                        // `deck.id` changes — including direct
+                                        // Lesson A -> Lesson B transitions via
+                                        // "Next lesson →" (where `.onAppear`
+                                        // outside `.id` would not re-fire).
+                                        if speakGuideDeckID == deck.id {
+                                            speakGuideDeckID = nil
+                                            DeckIntro.stop()
+                                            BhunteGuide.stop()
+                                            try? await Task.sleep(nanoseconds: 300_000_000)
+                                            guard !Task.isCancelled, activeDeckID == deck.id else { return }
+                                            BhunteGuide.speakArrival(deckID: deck.id)
+                                        } else {
+                                            DeckIntro.play(for: deck.id)
+                                        }
+                                    }
+                            }
+                        }
                         .toolbar {
                             ToolbarItem(placement: .navigationBarLeading) {
                                 Button { showingParents = true } label: {
@@ -1676,6 +1859,20 @@ struct ContentView: View {
                         .sheet(isPresented: $showingParents) {
                             ParentsView(pack: pack)
                         }
+                        .sheet(isPresented: $showingSignInGate) {
+                            ParentalGateView {
+                                // The gate dismisses itself first; give
+                                // the sheet a beat to close before the
+                                // sign-in sheet opens, or SwiftUI drops
+                                // the second presentation.
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                                    showingSignIn = true
+                                }
+                            }
+                        }
+                        .sheet(isPresented: $showingSignIn) {
+                            SignInView()
+                        }
                     }
                     .tabItem {
                         Label("Lessons", systemImage: "book.fill")
@@ -1684,8 +1881,13 @@ struct ContentView: View {
 
                     // --- Tab 2: Missions (new!) ---
                     NavigationStack {
-                        MissionsView(missions: pack.missions, words: pack.decks.flatMap { $0.words }, decks: pack.decks)
-                            .navigationTitle("Missions")
+                        MissionsView(
+                            missions: pack.missions,
+                            words: pack.decks.flatMap { $0.words },
+                            decks: pack.decks,
+                            onOpenMyGhar: { selectedTab = 3 }
+                        )
+                        .navigationTitle("Missions")
                     }
                     .tabItem {
                         Label("Missions", systemImage: "flag.fill")
@@ -1704,7 +1906,7 @@ struct ContentView: View {
 
                     // --- Tab 4: My Ghar (the house you build with XP) ---
                     NavigationStack {
-                        MyGharView(pack: pack)
+                        MyGharView(pack: pack, onOpenMissions: { selectedTab = 1 })
                             .navigationTitle("My Ghar")
                     }
                     .tabItem {
@@ -1720,13 +1922,34 @@ struct ContentView: View {
                     .tabItem {
                         Label("Leaderboard", systemImage: "trophy.fill")
                     }
+                    .badge(pendingDuelTurns.count)
                     .tag(4)
                 }
                 // Post-completion home guidance: coming back to the
                 // Lessons tab after a deck completion auto-plays the
                 // next-deck guidance (website justCompleted flow).
                 .onChange(of: selectedTab) { _, tab in
-                    if tab == 0 { maybeAutoplayJustCompleted() }
+                    if tab == 0 {
+                        maybeAutoplayJustCompleted()
+                        Task { await refreshPendingDuels() }
+                    } else if justCompletedAutoplayed {
+                        clearJustCompleted()
+                    }
+                }
+                .onChange(of: showFriendGames) { _, open in
+                    if !open { Task { await refreshPendingDuels() } }
+                }
+                .onChange(of: activeChildId) { _, _ in
+                    DeckProgress.resetSessionState()
+                    cancelPendingGuidanceTimers()
+                    clearJustCompleted()
+                    Task { await refreshPendingDuels() }
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active { Task { await refreshPendingDuels() } }
+                }
+                .task(id: activeChildId) {
+                    await refreshPendingDuels()
                 }
                 // Duel-game deep-link: tapping a notification sets
                 // pendingGameId in PushManager. Jump to the Leaderboard
@@ -1740,15 +1963,24 @@ struct ContentView: View {
                     selectedTab = 4
                     showFriendGames = true
                 }
-                // Coming BACK to the Lessons list after a deck: the
-                // celebration's auto-dismiss calls maybeAutoplay while
-                // the deck is still open (deckOpen blocks it, by
-                // design), and the tab never changes on the way back
-                // — so nothing fired when the kid actually landed on
-                // the list. This is the trigger that was missing:
-                // when the last open deck closes, play the guidance.
-                .onChange(of: deckOpen) { _, open in
-                    if !open { maybeAutoplayJustCompleted() }
+                // Coming BACK to the Lessons list from ANY deck (clicking
+                // `< Back` arrow): dismiss any in-lesson celebration overlay
+                // immediately, flush any completion waiting on the final
+                // word's audio, and let Bhunte announce what's next right away.
+                .onChange(of: activeDeckID) { oldID, newID in
+                    if oldID != nil && newID == nil {
+                        if deckCelebration != nil {
+                            cancelPendingGuidanceTimers()
+                            BhunteGuide.stop()
+                            withAnimation {
+                                deckCelebration = nil
+                                deckCelebrationDeckID = ""
+                                deckCelebrationNext = nil
+                            }
+                        }
+                        DeckProgress.flushPendingCompletionIfNeeded()
+                        maybeAutoplayJustCompleted()
+                    }
                 }
                 // Celebratory paywall: once, when the free tier is exhausted.
                 .onChange(of: hasFinishedFreeTier) { _, finished in
@@ -1760,46 +1992,15 @@ struct ContentView: View {
                 .sheet(isPresented: $showingCelebratoryPaywall) {
                     PaywallView()
                 }
-                // Dog celebration: once, when ALL missions are complete.
-                // Confetti + popup with a deep link to My Ghar.
-                .onChange(of: completedData) { _, _ in
-                    let done = (try? JSONDecoder().decode(Set<String>.self, from: completedData)) ?? []
-                    let total = pack.missions.count
-                    if total > 0 && done.count >= total && !dogCelebrated {
-                        dogCelebrated = true
-                        showingDogCelebration = true
-                        WinFanfare.play()
-                        // The reward moment gets the REAL bark, not the words.
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-                            DogBark.play()
-                        }
-                    }
-                }
+                // Dog & Golden Ball celebrations: check whenever completed OR
+                // verified missions change (unioning both sets so verified &
+                // teen missions are always counted even after sync).
+                .onChange(of: completedData) { _, _ in checkMissionMilestones(pack: pack) }
+                .onChange(of: verifiedData) { _, _ in checkMissionMilestones(pack: pack) }
                 .sheet(isPresented: $showingDogCelebration) {
                     DogCelebrationView(dogName: dogName) {
                         showingDogCelebration = false
                         selectedTab = 3 // Jump to My Ghar.
-                    }
-                }
-                // Golden ball celebration: once, when ALL teen
-                // missions are complete — the teen parallel to the
-                // dog moment, with its own big screen.
-                .onChange(of: completedData) { _, _ in
-                    let done = (try? JSONDecoder().decode(Set<String>.self, from: completedData)) ?? []
-                    if !TeenMissions.all.isEmpty,
-                       TeenMissions.all.allSatisfy({ done.contains($0.id) }),
-                       !ballCelebrated {
-                        ballCelebrated = true
-                        // Grant the ball right here too (My Ghar's
-                        // grantBall stays as the backstop).
-                        let ownedKey = "ghar.shop.owned"
-                        var owned = (try? JSONDecoder().decode(Set<String>.self, from: UserDefaults.standard.data(forKey: ownedKey) ?? Data())) ?? []
-                        if owned.insert("goldsoccerball").inserted,
-                           let data = try? JSONEncoder().encode(owned) {
-                            UserDefaults.standard.set(data, forKey: ownedKey)
-                        }
-                        showingBallCelebration = true
-                        QuizDing.play()
                     }
                 }
                 .fullScreenCover(isPresented: $showingBallCelebration) {
@@ -1815,8 +2016,11 @@ struct ContentView: View {
                         Text(errorMessage)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text("Is the backend running? (uvicorn app.main:app --reload)")
-                            .font(.caption)
+                            .multilineTextAlignment(.center)
+                        Button("Try again") {
+                            Task { await load() }
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
                     .padding()
                 } else {
@@ -1849,20 +2053,17 @@ struct ContentView: View {
                                     // Same free/premium gate as DeckRow /
                                     // nextUpTapped: on the free tier, a
                                     // Premium next deck shows the paywall
-                                    // instead of opening the lesson (the
-                                    // gate was bypassed here, 2026-12-03).
+                                    // instead of opening the lesson.
+                                    let finishedID = deckCelebrationDeckID
+                                    cancelPendingGuidanceTimers()
                                     deckCelebration = nil
+                                    deckCelebrationDeckID = ""
                                     deckCelebrationNext = nil
-                                    // The arrival guide speaks for this
-                                    // deck, so the home guidance is spent
-                                    // — clear it so it doesn't fire later.
-                                    clearJustCompleted()
-                                    selectedTab = 0
                                     if next.id == "alphabet" || next.id == "numbers" || isUnlocked {
-                                        speakGuideDeckID = next.id
-                                        nextUpDeck = next
-                                        nextUpDeckShown = true
+                                        openDeck(next, speakGuide: !BhunteGuide.isTeenDeck(finishedID))
                                     } else {
+                                        clearJustCompleted()
+                                        selectedTab = 0
                                         nextUpPaywall = true
                                     }
                                 }) {
@@ -1884,7 +2085,10 @@ struct ContentView: View {
                     }
                     .transition(.scale(scale: 0.8).combined(with: .opacity))
                     .onTapGesture {
+                        celebrationDismissWork?.cancel()
+                        celebrationDismissWork = nil
                         deckCelebration = nil
+                        deckCelebrationDeckID = ""
                         deckCelebrationNext = nil
                         // Dismissed by hand — same as the auto-dismiss:
                         // back on Lessons, auto-play the next-deck
@@ -1898,10 +2102,7 @@ struct ContentView: View {
                 let deckID = note.userInfo?["deckID"] as? String ?? ""
                 let nextDeck = nextDeck(after: deckID)
                 let allDone = (pack?.decks.count ?? 0) > 0 && nextDeck == nil
-                withAnimation(.spring(response: 0.4, dampingFraction: 0.7)) {
-                    deckCelebration = title
-                    deckCelebrationNext = nextDeck
-                }
+                cancelPendingGuidanceTimers()
                 // Post-completion home guidance (website): remember
                 // what was just finished and what's next, so coming
                 // back to Lessons rewrites Bhunte's bubble and
@@ -1913,32 +2114,90 @@ struct ContentView: View {
                     justCompletedAllDone = allDone
                     justCompletedDeckID = deckID
                     justCompletedAutoplayed = false
+                } else {
+                    clearJustCompleted()
+                }
+                // If the kid already clicked `< Back` to Lessons while the
+                // final word was finishing, go straight to Bhunte's
+                // "Now let's move to {next}!" guidance on the Lessons screen.
+                if activeDeckID == nil && selectedTab == 0 {
+                    QuizDing.play()
+                    maybeAutoplayJustCompleted()
+                    return
+                }
+                withAnimation(.spring(response: 0.4, dampingFraction: 0.7)) {
+                    deckCelebration = title
+                    deckCelebrationDeckID = deckID
+                    deckCelebrationNext = nextDeck
                 }
                 QuizDing.play()
-                // Bhunte's congratulations (2026-12-03 — supersedes
-                // the 2026-10-23 "plain ding, no voice" call, per
-                // Som's ask for the site's guidance). Teen decks
-                // stay silent (Prakash's territory). A 0.6s breath
-                // after the ding, so Bhunte never talks over it —
-                // the website's rule (2026-11-14).
+                // Bhunte's congratulations: 0.55s breath after the ding so
+                // Bhunte never talks over it (and the last word already
+                // finished playing before `.deckCompleted` posted).
                 if !BhunteGuide.isTeenDeck(deckID) {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    let speakWork = DispatchWorkItem {
                         BhunteGuide.speakCompletion(allDone: allDone)
                     }
+                    celebrationSpeakWork = speakWork
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: speakWork)
                 }
-                // Give the kid time to tap "Next lesson" when there is one.
-                let dismissAfter = nextDeck == nil ? 3.0 : 6.0
-                DispatchQueue.main.asyncAfter(deadline: .now() + dismissAfter) {
+                // Keep the celebration card visible long enough for
+                // `deck_complete.m4a` (~4.5s) to finish plus time to tap
+                // "Next lesson →" (tapping the card or `< Back` dismisses sooner).
+                let dismissAfter = nextDeck == nil ? 6.0 : 10.0
+                let dismissWork = DispatchWorkItem {
                     withAnimation {
                         deckCelebration = nil
+                        deckCelebrationDeckID = ""
                         deckCelebrationNext = nil
                     }
-                    // Celebration's gone and the kid is back on
-                    // Lessons — auto-play the next-deck guidance
-                    // (website justCompleted flow).
+                    // If the kid is already back on Lessons, auto-play the
+                    // next-deck guidance now.
                     maybeAutoplayJustCompleted()
                 }
+                celebrationDismissWork = dismissWork
+                DispatchQueue.main.asyncAfter(deadline: .now() + dismissAfter, execute: dismissWork)
             }
+    }
+
+    private func checkMissionMilestones(pack: ContentPack) {
+        let completed = (try? JSONDecoder().decode(Set<String>.self, from: completedData)) ?? []
+        let verified = (try? JSONDecoder().decode(Set<String>.self, from: verifiedData)) ?? []
+        let done = completed.union(verified)
+        let ownedKey = "ghar.shop.owned"
+
+        // All regular pack missions complete -> grant Bhunte ("dog") immediately
+        // so MissionsView flips to "Bhunte unlocked!" right away, and celebrate once.
+        let allRegularDone = !pack.missions.isEmpty && pack.missions.allSatisfy { done.contains($0.id) }
+        if allRegularDone {
+            var owned = (try? JSONDecoder().decode(Set<String>.self, from: UserDefaults.standard.data(forKey: ownedKey) ?? Data())) ?? []
+            if owned.insert("dog").inserted,
+               let data = try? JSONEncoder().encode(owned) {
+                UserDefaults.standard.set(data, forKey: ownedKey)
+            }
+            if !dogCelebrated {
+                dogCelebrated = true
+                showingDogCelebration = true
+                WinFanfare.play()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                    DogBark.play()
+                }
+            }
+        }
+
+        // All teen missions complete -> grant golden soccer ball immediately & celebrate once.
+        if !TeenMissions.all.isEmpty, TeenMissions.all.allSatisfy({ done.contains($0.id) }) {
+            var owned = (try? JSONDecoder().decode(Set<String>.self, from: UserDefaults.standard.data(forKey: ownedKey) ?? Data())) ?? []
+            if owned.insert("goldsoccerball").inserted,
+               let data = try? JSONEncoder().encode(owned) {
+                UserDefaults.standard.set(data, forKey: ownedKey)
+            }
+            if !ballCelebrated {
+                ballCelebrated = true
+                showingBallCelebration = true
+                QuizDing.play()
+            }
+        }
     }
 
     private func load() async {
@@ -1974,6 +2233,7 @@ struct MissionsView: View {
     let words: [Word]
     /// All decks, for the certificate card (the all-decks prize).
     let decks: [Deck]
+    var onOpenMyGhar: (() -> Void)? = nil
     @AppStorage("ghar.xp.total") private var totalXP = 0
     @AppStorage("ghar.missions.completed") private var completedData = Data()
     @AppStorage("ghar.missions.verified") private var verifiedData = Data()
@@ -1982,13 +2242,19 @@ struct MissionsView: View {
     // daily done, this view refreshes on its own — same UserDefaults key.
     @AppStorage("ghar.daily.done") private var dailyDoneDate = ""
     @AppStorage("ghar.streak.count") private var streakCount = 0
+    @AppStorage("ghar.streak.lastDay") private var streakLastDay = ""
     @AppStorage("ghar.shop.owned") private var ownedData = Data()
+    @AppStorage("ghar.dog.stage") private var dogStage = 0
+    @StateObject private var teaserBhunte = BhunteRiveDriver()
     @State private var showingPaywall = false
     @State private var selectedMissionID: String?
     @State private var showingQuizBlitz = false
     @State private var teachBackSession: TeachBackSession?
 
     private var dailyDoneToday: Bool { dailyDoneDate == Streak.todayString }
+    private var activeStreakCount: Int {
+        (streakLastDay == Streak.todayString || streakLastDay == Streak.yesterdayString) ? streakCount : 0
+    }
 
     /// True when every mission is finished. Missions lock once done, so
     /// on a Mission day there is nothing left to "complete for real" —
@@ -2004,10 +2270,11 @@ struct MissionsView: View {
         mission.id == "tihar-greeting" || mission.id == "count-to-five"
     }
 
-    /// The IDs of finished missions, decoded from storage.
-    /// @AppStorage only holds simple types (Int, String, Data...), so a Set
-    /// gets JSON-encoded into Data — our little packing trick.
-    private var completedIDs: Set<String> {        (try? JSONDecoder().decode(Set<String>.self, from: completedData)) ?? []
+    /// The IDs of finished missions, decoded from storage (unioning verified
+    /// so synced verified & teen missions always count as completed).
+    private var completedIDs: Set<String> {
+        let completed = (try? JSONDecoder().decode(Set<String>.self, from: completedData)) ?? []
+        return completed.union(verifiedIDs)
     }
 
     /// Same trick for grown-up-verified missions: the gold-star set.
@@ -2045,16 +2312,24 @@ struct MissionsView: View {
         (try? JSONDecoder().decode(Set<String>.self, from: ownedData)) ?? []
     }
 
-    /// Teaser banner: complete ALL missions to unlock the dog for My Ghar.
-    /// Shows progress; once unlocked, celebrates instead.
+    /// Teaser banner: complete ALL missions to unlock live 3D Bhunte for My Ghar.
+    /// Shows a framed live 3D Rive Puppy preview in a mini My Ghar room +
+    /// Puppy → Big Dog growth showcase + progress bar (matching missions.html).
     @ViewBuilder
     private func dogTeaserCard() -> some View {
         if ownedIDs.contains("dog") {
             HStack(spacing: 12) {
-                Text("🐕").font(.largeTitle)
+                Group {
+                    if let img = myGharSprite(dogStage >= 2 ? "bhunte_3d_big_idle" : "bhunte_3d_idle") {
+                        img.resizable().scaledToFit()
+                    } else {
+                        Text("🐕").font(.largeTitle)
+                    }
+                }
+                .frame(width: 56, height: 56)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Dog unlocked!").font(.headline)
-                    Text("Check My Ghar to meet your new buddy.")
+                    Text("Bhunte unlocked!").font(.headline)
+                    Text("Visit My Ghar to play fetch, feed him, and watch him grow.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -2067,19 +2342,107 @@ struct MissionsView: View {
             .background(Color(.systemBackground))
             .clipShape(RoundedRectangle(cornerRadius: 16))
             .shadow(color: .black.opacity(0.06), radius: 4, x: 0, y: 2)
+            .contentShape(Rectangle())
+            .onTapGesture { onOpenMyGhar?() }
         } else {
-            HStack(spacing: 12) {
-                Text("🐕").font(.largeTitle)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Mystery reward!").font(.headline)
-                    Text("Complete all \(missions.count) missions to earn an amazing reward for My Ghar…")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("🐶 Unlock Bhunte!")
+                        .font(.headline)
+                    Spacer()
+                    Text("\(doneCount) of \(missions.count) missions")
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.orange.opacity(0.15))
+                        .foregroundStyle(.orange)
+                        .clipShape(Capsule())
                 }
-                Spacer()
-                Text("\(doneCount)/\(missions.count)")
-                    .font(.headline)
-                    .foregroundStyle(.orange)
+
+                HStack(alignment: .center, spacing: 14) {
+                    // Mini My Ghar room preview running the live 3D Rive Puppy.
+                    ZStack(alignment: .bottom) {
+                        Group {
+                            if let bg = myGharSprite("room_bg") {
+                                bg.resizable().scaledToFill()
+                            } else {
+                                Color(red: 0.96, green: 0.90, blue: 0.80)
+                            }
+                        }
+                        .frame(width: 124, height: 112)
+                        .clipped()
+
+                        RiveBhunteView(stage: 0, driver: teaserBhunte, onTap: {
+                            DogBark.play()
+                        })
+                        .frame(width: 90, height: 90)
+                        .padding(.bottom, 2)
+                    }
+                    .frame(width: 124, height: 112)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .overlay(alignment: .topLeading) {
+                        Text("✨ Preview")
+                            .font(.system(size: 10, weight: .heavy))
+                            .foregroundStyle(Color(red: 0.23, green: 0.15, blue: 0.09))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color(red: 1.0, green: 0.99, blue: 0.96).opacity(0.92))
+                            .clipShape(Capsule())
+                            .padding(6)
+                            .allowsHitTesting(false)
+                    }
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(Color(red: 0.71, green: 0.55, blue: 0.35).opacity(0.45), lineWidth: 1.5)
+                    )
+                    .shadow(color: .black.opacity(0.10), radius: 5, x: 0, y: 2)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Finish ALL \(missions.count) missions to unlock your live 3D dog Bhunte in My Ghar — feed him, play fetch, and watch him grow!")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        ProgressView(value: Double(doneCount), total: Double(max(missions.count, 1)))
+                            .tint(.green)
+
+                        // Puppy → Big Dog growth preview pill
+                        HStack(spacing: 5) {
+                            if let puppyImg = myGharSprite("bhunte_3d_idle") {
+                                puppyImg.resizable().scaledToFit()
+                                    .frame(width: 28, height: 28)
+                            }
+                            Text("Puppy →")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.secondary)
+                            if let bigImg = myGharSprite("bhunte_3d_big_idle") {
+                                bigImg.resizable().scaledToFit()
+                                    .frame(width: 30, height: 30)
+                            }
+                            Text("Big Dog")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.orange.opacity(0.09))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+
+                HStack {
+                    Text("👆 Tap Bhunte in the preview to say hi!")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                    if let onOpenMyGhar {
+                        Button("🏠 See My Ghar", action: onOpenMyGhar)
+                            .font(.caption.weight(.bold))
+                            .buttonStyle(.borderedProminent)
+                            .tint(.green)
+                            .controlSize(.small)
+                    }
+                }
             }
             .padding()
             .background(Color(.systemBackground))
@@ -2095,10 +2458,21 @@ struct MissionsView: View {
         TeenMissions.all.filter { completedIDs.contains($0.id) }.count
     }
 
+    /// The claimed teen mystery prize ID — falls back to detecting an already-
+    /// owned teen mystery prize (e.g. synced from another device) so it can't re-roll.
+    private var claimedTeenMysteryID: String {
+        if !teenMysteryClaimed.isEmpty { return teenMysteryClaimed }
+        if let synced = teenPrizeItems.first(where: { ownedIDs.contains($0.id) }) {
+            return synced.id
+        }
+        return ""
+    }
+
     /// One-time random teen prize at 4 teen missions: grants the
     /// item straight into the shared owned set (My Ghar reads the
     /// same storage), then remembers the claim so it never re-rolls.
     private func claimTeenMystery() {
+        guard claimedTeenMysteryID.isEmpty, teenDoneCount >= 4 else { return }
         let pool = teenPrizeItems.filter { !ownedIDs.contains($0.id) }
         guard let prize = pool.randomElement() ?? teenPrizeItems.first else { return }
         var ids = ownedIDs
@@ -2138,8 +2512,9 @@ struct MissionsView: View {
             Divider()
             HStack(spacing: 12) {
                 Text("🎁").font(.title2)
-                if !teenMysteryClaimed.isEmpty {
-                    let prize = teenPrizeItems.first { $0.id == teenMysteryClaimed }
+                let claimedID = claimedTeenMysteryID
+                if !claimedID.isEmpty {
+                    let prize = teenPrizeItems.first { $0.id == claimedID }
                     Text("Mystery prize won: \(prize?.icon ?? "🎁") \(prize?.nameEn ?? "") — it's in My Ghar!")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -2160,7 +2535,7 @@ struct MissionsView: View {
             // uniform random draw from the prizes the child does not
             // already own. Apple asks that the odds be visible before
             // the draw, so they are printed here while unclaimed.
-            if teenMysteryClaimed.isEmpty {
+            if claimedTeenMysteryID.isEmpty {
                 Text("Mystery prize: one of 👟 Sneakers, 🏀 Basketball, or 🎮 Game Controller — picked at random, each prize you don't own yet has an equal chance. Earned by finishing 4 teen missions, never for sale.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -2186,8 +2561,8 @@ struct MissionsView: View {
                 Text(earned ? "Certificate earned!" : "Your certificate is waiting")
                     .font(.headline)
                 Text(earned
-                     ? "You finished all \(total) lessons — tap to see your Certified Neprican certificate."
-                     : "Complete all \(total) lessons to earn your Certified Neprican certificate.")
+                     ? "You finished all \(total) lessons — tap to see your Ghar certificate."
+                     : "Complete all \(total) lessons to earn your Ghar certificate.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -2431,7 +2806,7 @@ struct MissionsView: View {
                     Text("Streak Challenge")
                         .font(.headline)
                     Spacer()
-                    Text("\u{1F525} \(streakCount) day\(streakCount == 1 ? "" : "s")")
+                    Text("\u{1F525} \(activeStreakCount) day\(activeStreakCount == 1 ? "" : "s")")
                         .font(.subheadline)
                         .bold()
                         .foregroundStyle(.orange)
@@ -2505,14 +2880,16 @@ struct MissionsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    if let refID = challenge.refIDs.first,
-                       let suggested = missions.first(where: { $0.id == refID }) {
+                    let suggested = challenge.refIDs.first
+                        .flatMap { refID in missions.first(where: { $0.id == refID && !completedIDs.contains($0.id) }) }
+                        ?? missions.first(where: { !completedIDs.contains($0.id) })
+                    if let suggested {
                         Button("Start: \(suggested.titleEn) \u{2192}") {
                             selectedMissionID = suggested.id
                         }
                         .buttonStyle(.borderedProminent)
                     }
-                    Text("Complete any mission below for real to finish — +15 XP bonus.")
+                    Text("Complete any mission below for real to finish — +\(challenge.xp) XP bonus.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -2602,7 +2979,8 @@ struct MissionsView: View {
                         .font(.subheadline)
                         .foregroundStyle(.primary)
                     Spacer()
-                    Text("+\(mission.xp) XP")
+                    let displayXP = mission.difficulty == "teen" ? mission.verifiedXp : mission.xp
+                    Text("+\(displayXP) XP")
                         .font(.caption)
                         .bold()
                         .padding(.horizontal, 8)
@@ -2641,7 +3019,9 @@ struct MissionsView: View {
 ///   build settings) or iOS kills the app the moment recording starts.
 final class MissionRecorder: ObservableObject {
     @Published var isRecording = false
+    @Published var levels: [CGFloat] = Array(repeating: 0.15, count: 12)
     private var recorder: AVAudioRecorder?
+    private var meterTimer: Timer?
     // Serial queue for audio-session work: setActive can block the main
     // thread (Xcode purple warning), and serial keeps start/stop from
     // racing each other.
@@ -2656,14 +3036,8 @@ final class MissionRecorder: ObservableObject {
     }
 
     func start(to url: URL) {
-        // Session setup goes through sessionQueue (off main thread).
-        // The recorder also starts on sessionQueue — AVAudioRecorder.record()
-        // internally activates the session, which triggers Xcode's purple
-        // warning if called on main.
         sessionQueue.async { [weak self] in
             let session = AVAudioSession.sharedInstance()
-            // .defaultToSpeaker: without it, .playAndRecord routes to the
-            // earpiece and the grown-up can't hear the kid's recording.
             try? session.setCategory(.playAndRecord, mode: .default, options: .defaultToSpeaker)
             try? session.setActive(true)
             let settings: [String: Any] = [
@@ -2673,24 +3047,40 @@ final class MissionRecorder: ObservableObject {
                 AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
             ]
             let recorder = try? AVAudioRecorder(url: url, settings: settings)
+            recorder?.isMeteringEnabled = true
             recorder?.record()
             let isRecording = recorder?.isRecording ?? false
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.recorder = recorder
                 self.isRecording = isRecording
+                self.levels = Array(repeating: 0.15, count: 12)
+                self.meterTimer?.invalidate()
+                if isRecording {
+                    self.meterTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+                        guard let self, let rec = self.recorder, self.isRecording else { return }
+                        rec.updateMeters()
+                        let power = rec.averagePower(forChannel: 0)
+                        let normalized = CGFloat(max(0.12, min(1.0, (power + 50) / 45)))
+                        self.levels.removeFirst()
+                        self.levels.append(normalized)
+                    }
+                }
             }
         }
     }
 
     func stop() {
-        // Stop the recorder on sessionQueue too — stop() can deactivate
-        // the session internally, which warns on main.
+        DispatchQueue.main.async {
+            self.meterTimer?.invalidate()
+            self.meterTimer = nil
+        }
         sessionQueue.async { [weak self] in
             self?.recorder?.stop()
             DispatchQueue.main.async {
                 self?.recorder = nil
                 self?.isRecording = false
+                self?.levels = Array(repeating: 0.15, count: 12)
             }
             // Back to playback mode so word audio goes through the speaker.
             let session = AVAudioSession.sharedInstance()
@@ -2710,6 +3100,7 @@ struct ProveItSheet: View {
     let onHandOff: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
+    @State private var comparePlayer: AVQueuePlayer?
     @State private var hasRecording = false
     @State private var showDenied = false
     // Anti-cheat: proof needs at least 2 seconds of audio.
@@ -2738,9 +3129,17 @@ struct ProveItSheet: View {
                 .buttonStyle(.borderedProminent)
                 .tint(recorder.isRecording ? .red : .blue)
 
-                // Live timer: the kid watches the seconds count up, and
-                // proof under 2s doesn't count — no more empty "proof".
+                // Live waveform + timer while recording.
                 if recorder.isRecording {
+                    HStack(alignment: .center, spacing: 5) {
+                        ForEach(Array(recorder.levels.enumerated()), id: \.offset) { _, level in
+                            Capsule()
+                                .fill(Color.red.gradient)
+                                .frame(width: 6, height: max(8, level * 40))
+                                .animation(.easeOut(duration: 0.08), value: level)
+                        }
+                    }
+                    .frame(height: 44)
                     Text(recordedSeconds < 2.0
                          ? String(format: "%.0fs… keep talking!", recordedSeconds)
                          : String(format: "%.0fs — good, you can stop!", recordedSeconds))
@@ -2754,6 +3153,17 @@ struct ProveItSheet: View {
                 }
 
                 if hasRecording && !recorder.isRecording {
+                    if mission.hasAudio, let modelURL = missionModelURL {
+                        Button {
+                            playCompare(modelURL: modelURL)
+                        } label: {
+                            Label("Compare: Model → Me", systemImage: "waveform")
+                                .font(.title3)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+
                     Button(action: playProof) {
                         Label("▶ Play my recording", systemImage: "play.circle.fill")
                             .font(.title3)
@@ -2783,6 +3193,8 @@ struct ProveItSheet: View {
             .onDisappear {
                 tickTimer?.invalidate()
                 tickTimer = nil
+                player?.pause()
+                comparePlayer?.pause()
                 if recorder.isRecording { recorder.stop() }
             }
             .alert("Microphone is off", isPresented: $showDenied) {
@@ -2823,6 +3235,23 @@ struct ProveItSheet: View {
                 showDenied = true
             }
         }
+    }
+
+    private var missionModelURL: URL? {
+        let base = GharAPI.baseURLString.hasSuffix("/")
+            ? String(GharAPI.baseURLString.dropLast())
+            : GharAPI.baseURLString
+        let path = mission.audioUrl.hasPrefix("/") ? mission.audioUrl : "/" + mission.audioUrl
+        guard let url = URL(string: base + path) else { return nil }
+        if url.isFileURL, !FileManager.default.fileExists(atPath: url.path) { return nil }
+        return url
+    }
+
+    private func playCompare(modelURL: URL) {
+        player?.pause()
+        comparePlayer?.pause()
+        comparePlayer = AVQueuePlayer(items: [AVPlayerItem(url: modelURL), AVPlayerItem(url: proofURL)])
+        comparePlayer?.play()
     }
 
     private func playProof() {
@@ -3071,6 +3500,17 @@ struct TeachBackView: View {
                 Label("Nice! You said it!", systemImage: "checkmark.circle.fill")
                     .font(.headline)
                     .foregroundStyle(.green)
+                if (word.hasAudio ?? true), !word.audioUrl.isEmpty,
+                   let url = URL(string: (GharAPI.baseURLString.hasSuffix("/") ? String(GharAPI.baseURLString.dropLast()) : GharAPI.baseURLString) + (word.audioUrl.hasPrefix("/") ? word.audioUrl : "/" + word.audioUrl)) {
+                    Button {
+                        clipPlayer?.pause()
+                        clipPlayer = AVQueuePlayer(items: [AVPlayerItem(url: url), AVPlayerItem(url: clipURL)])
+                        clipPlayer?.play()
+                    } label: {
+                        Label("Compare: Model → Me", systemImage: "waveform")
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
                 Button("Hear yourself") {
                     clipPlayer?.pause()
                     clipPlayer = AVPlayer(url: clipURL)
@@ -3102,6 +3542,7 @@ struct TeachBackView: View {
                                 recordedSeconds = 0
                                 tooShort = false
                                 recorder.start(to: clipURL)
+                                tickTimer?.invalidate()
                                 tickTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
                                     recordedSeconds += 0.1
                                 }
@@ -3114,9 +3555,17 @@ struct TeachBackView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
                 .controlSize(.large)
-                // Live timer: the kid watches the seconds count up, and
-                // recordings under 2s don't count — no more empty proof.
+                // Live waveform + timer while recording.
                 if recorder.isRecording {
+                    HStack(alignment: .center, spacing: 5) {
+                        ForEach(Array(recorder.levels.enumerated()), id: \.offset) { _, level in
+                            Capsule()
+                                .fill(Color.red.gradient)
+                                .frame(width: 6, height: max(8, level * 40))
+                                .animation(.easeOut(duration: 0.08), value: level)
+                        }
+                    }
+                    .frame(height: 44)
                     Text(recordedSeconds < 2.0
                          ? String(format: "%.0fs\u{2026} keep talking!", recordedSeconds)
                          : String(format: "%.0fs \u{2014} good, you can stop!", recordedSeconds))
@@ -3136,6 +3585,12 @@ struct TeachBackView: View {
         }
         .padding()
         .navigationTitle("Teach-Back")
+        .onDisappear {
+            tickTimer?.invalidate()
+            tickTimer = nil
+            if recorder.isRecording { recorder.stop() }
+            clipPlayer?.pause()
+        }
     }
 }
 
@@ -3166,7 +3621,8 @@ struct MissionDetailView: View {
     @State private var xpBusy = false
 
     private var completedIDs: Set<String> {
-        (try? JSONDecoder().decode(Set<String>.self, from: completedData)) ?? []
+        let completed = (try? JSONDecoder().decode(Set<String>.self, from: completedData)) ?? []
+        return completed.union(verifiedIDs)
     }
     private var verifiedIDs: Set<String> {
         (try? JSONDecoder().decode(Set<String>.self, from: verifiedData)) ?? []
@@ -3204,7 +3660,7 @@ struct MissionDetailView: View {
         if DailyChallenge.today().format == .mission, !Streak.dailyDoneToday, isUnlocked {
             Streak.markDailyDone()
             totalXP += DailyChallenge.today().xp
-            lastWin = "Daily challenge complete! +15 XP"
+            lastWin = "Daily challenge complete! +\(DailyChallenge.today().xp) XP"
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             xpBusy = false
@@ -3254,7 +3710,7 @@ struct MissionDetailView: View {
         if DailyChallenge.today().format == .mission, !Streak.dailyDoneToday, isUnlocked {
             Streak.markDailyDone()
             totalXP += DailyChallenge.today().xp
-            lastWin = "Daily challenge complete! +15 XP"
+            lastWin = "Daily challenge complete! +\(DailyChallenge.today().xp) XP"
         }
         completedData = (try? JSONEncoder().encode(ids)) ?? Data()
         // Hold the lock briefly: @AppStorage writes are async, and a second
@@ -3293,7 +3749,7 @@ struct MissionDetailView: View {
         if DailyChallenge.today().format == .mission, !Streak.dailyDoneToday, isUnlocked {
             Streak.markDailyDone()
             totalXP += DailyChallenge.today().xp
-            lastWin = "Daily challenge complete! +15 XP"
+            lastWin = "Daily challenge complete! +\(DailyChallenge.today().xp) XP"
         }
         // Same async-storage guard as markDone: hold the lock until the
         // @AppStorage write lands, so a double-tap can't double-pay.
@@ -4443,6 +4899,7 @@ struct TeachingArt: View {
 // It says the word out loud as it opens.
 struct TeachingCard: View {
     let word: Word
+    var onHeard: ((Word, AVPlayerItem?) -> Void)? = nil
     let onClose: () -> Void
     @State private var player: AVPlayer?   // kept alive so Som's recording plays through
 
@@ -4501,10 +4958,13 @@ struct TeachingCard: View {
         if word.hasAudio == true,
            let url = URL(string: GharAPI.baseURLString + word.audioUrl) {
             player?.pause()
-            player = AVPlayer(url: url)
+            let item = AVPlayerItem(url: url)
+            player = AVPlayer(playerItem: item)
             player?.play()
+            onHeard?(word, item)
         } else {
             NepaliSpeaker.say(nepali: word.devanagari, romanized: word.romanized)
+            onHeard?(word, nil)
         }
     }
 }
@@ -4764,20 +5224,31 @@ struct FestivalView: View {
         .navigationTitle(deck.title)
         .overlay {
             if let word = teachingWord {
-                TeachingCard(word: word) { teachingWord = nil }
+                TeachingCard(word: word, onHeard: { w, item in
+                    DeckProgress.recordHeard(w.id, in: deck, after: item, fallbackDelay: item == nil ? 1.2 : 0)
+                }) {
+                    teachingWord = nil
+                }
             }
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.8), value: teachingWord?.id)
+        .onAppear {
+            DeckProgress.beginSession(for: deck)
+            DeckProgress.evaluate(deck)
+        }
     }
 
     /// Same as DeckView's: builds the full audio URL and plays Som's recording.
     private func play(word: Word) {
-        DeckProgress.markHeard(word.id)
-        DeckProgress.evaluate(deck)
-        guard let url = URL(string: GharAPI.baseURLString + word.audioUrl) else { return }
-        player?.pause()
-        player = AVPlayer(url: url)
-        player?.play()
+        if let url = URL(string: GharAPI.baseURLString + word.audioUrl) {
+            player?.pause()
+            let item = AVPlayerItem(url: url)
+            player = AVPlayer(playerItem: item)
+            player?.play()
+            DeckProgress.recordHeard(word.id, in: deck, after: item)
+        } else {
+            DeckProgress.recordHeard(word.id, in: deck)
+        }
     }
 
     /// "Say it this Dashain/Tihar": Som's recording when he's recorded the
@@ -4871,11 +5342,21 @@ struct ConversationsView: View {
         .navigationTitle(deck.title)
         .overlay {
             if let word = teachingWord {
-                TeachingCard(word: word) { teachingWord = nil }
+                TeachingCard(word: word, onHeard: { w, item in
+                    DeckProgress.recordHeard(w.id, in: deck, after: item, fallbackDelay: item == nil ? 1.2 : 0)
+                }) {
+                    teachingWord = nil
+                }
             }
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.8), value: teachingWord?.id)
-        .onAppear { DeckProgress.evaluate(deck) }
+        .onAppear {
+            speaker.onWordHeard = { w, item in
+                DeckProgress.recordHeard(w.id, in: deck, after: item, fallbackDelay: item == nil ? 1.5 : 0)
+            }
+            DeckProgress.beginSession(for: deck)
+            DeckProgress.evaluate(deck)
+        }
         .onDisappear { DeckProgress.evaluate(deck) }
     }
 }
@@ -4900,6 +5381,9 @@ final class DialogueSpeaker: NSObject, ObservableObject, AVSpeechSynthesizerDele
     /// Keeps a recording alive while it plays.
     private var player: AVPlayer?
     private var playerObserver: NSObjectProtocol?
+    /// Optional hook so ConversationsView evaluates deck completion immediately
+    /// as each phrase is spoken (waiting for the final phrase's audio to finish).
+    var onWordHeard: ((Word, AVPlayerItem?) -> Void)?
 
     override init() {
         super.init()
@@ -4912,7 +5396,6 @@ final class DialogueSpeaker: NSObject, ObservableObject, AVSpeechSynthesizerDele
     ///
     /// His recording wins when it exists — TTS is the fallback.
     func play(word: Word, onFinish: @escaping () -> Void, onPreempt: @escaping () -> Void) {
-        DeckProgress.markHeard(word.id)
         if self.onFinish != nil {
             self.onPreempt?()   // someone else was mid-line — reset their UI first
         }
@@ -4938,9 +5421,19 @@ final class DialogueSpeaker: NSObject, ObservableObject, AVSpeechSynthesizerDele
                 if let cb = cb { cb() }
             }
             player?.play()
+            if let onWordHeard {
+                onWordHeard(word, item)
+            } else {
+                DeckProgress.markHeard(word.id)
+            }
             return
         }
         playTTS(nepali: word.devanagari, romanized: word.romanized)
+        if let onWordHeard {
+            onWordHeard(word, nil)
+        } else {
+            DeckProgress.markHeard(word.id)
+        }
     }
 
     /// TTS-only path (for callers without a Word).
@@ -5224,12 +5717,12 @@ struct NowSpeakingBubble: View {
         .multilineTextAlignment(.center)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(.white)
+        .background(Color(.systemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
         .overlay(alignment: isA ? .bottomLeading : .bottomTrailing) {
             ChatTail()
-                .fill(.white)
+                .fill(Color(.systemBackground))
                 .frame(width: 18, height: 11)
                 .offset(x: isA ? 22 : -22, y: 10)
         }
@@ -5669,161 +6162,381 @@ struct ConvoPracticeView: View {
 /// with no recorded audio yet (like Animals right now) shows dimmed with
 /// a "Coming soon" note — and wakes up on its own the moment Som's
 /// recordings land, no code change needed.
-/// Shaky Words practice (Phase 5.5): an adaptive deck built from
-/// the learner's OWN history — no AI, just their records. Same three
-/// buckets as the website's review deck, in the same order:
-///   1. words the quiz caught (most-missed first),
-///   2. words traced in Writing but not yet passed,
-///   3. words heard in a lesson but never traced.
-/// Capped at 12; a word appears once, in its first bucket.
-/// Practising is a free lesson deck (audit #14, like the website):
-/// hear each word, no quiz, no XP, no free-question cost. Words
-/// leave the shaky list by being answered correctly in a real quiz
-/// (QuizMissed.noteMastered), not here — the loop closes by playing.
-/// The deck builder is a shared static func so the Quiz tab card's
-/// count and this view's deck always agree — the card must count ALL
-/// three buckets, not just the missed words, or it says "All clear!"
-/// while the deck still has words in it.
+/// Shaky Words practice (reworked in 1.2): tracks ONLY real quiz/game misses
+/// from `QuizMissed.all` (sorted most-missed first), so mastering words inside
+/// Shaky Words actually clears the list down to "All clear! 🎉" instead of
+/// refilling forever from untraced lesson words.
 enum ShakyWordsDeck {
-    static func build(pack: ContentPack) -> [Word] {
+    static func allMissed(pack: ContentPack) -> [Word] {
         let allWords = pack.decks.flatMap { $0.words }
         let byId = Dictionary(uniqueKeysWithValues: allWords.map { ($0.id, $0) })
-        func csvSet(_ key: String) -> Set<String> {
-            Set(UserDefaults.standard.string(forKey: key)?.split(separator: ",").map(String.init) ?? [])
-        }
-        let heardIDs: Set<String> = {
-            guard let data = UserDefaults.standard.data(forKey: "ghar.heard.words"),
-                  let set = try? JSONDecoder().decode(Set<String>.self, from: data)
-            else { return [] }
-            return set
-        }()
         var seen = Set<String>()
         var out: [Word] = []
-        func add(_ id: String) {
-            guard !seen.contains(id), let w = byId[id] else { return }
+        for id in QuizMissed.all.sorted(by: { $0.value > $1.value }).map(\.key) {
+            guard !seen.contains(id), let w = byId[id] else { continue }
             seen.insert(id)
             out.append(w)
         }
-        // Bucket 1: the quiz's catches, most-missed first.
-        for id in QuizMissed.all.sorted(by: { $0.value > $1.value }).map(\.key) {
-            add(id)
-        }
-        // Bucket 2: traced in Writing, not yet passed.
-        let traced = csvSet("ghar.writing.traced")
-        let done = csvSet("ghar.writing.done")
-        for id in traced.subtracting(done).sorted() { add(id) }
-        // Bucket 3: heard in a lesson, never traced.
-        for id in heardIDs.subtracting(traced).sorted() { add(id) }
-        return Array(out.prefix(12))
+        return out
+    }
+
+    static func build(pack: ContentPack) -> [Word] {
+        Array(allMissed(pack: pack).prefix(12))
     }
 }
 
 struct ShakyWordsView: View {
     let pack: ContentPack
+    @AppStorage("ghar.quiz.missed") private var missedData = Data()
+    @State private var sessionID = UUID()
 
-    /// The review deck, in bucket order.
-    private var reviewWords: [Word] { ShakyWordsDeck.build(pack: pack) }
+    private var reviewWords: [Word] {
+        _ = missedData
+        return ShakyWordsDeck.build(pack: pack)
+    }
 
     var body: some View {
-        if reviewWords.isEmpty {
-            VStack(spacing: 16) {
-                Text("🎉").font(.system(size: 64))
-                Text("All clear!")
-                    .font(.title2).bold()
-                Text("No shaky words right now. Keep playing quizzes and any word you miss will show up here to practise.")
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+        Group {
+            if reviewWords.isEmpty {
+                VStack(spacing: 16) {
+                    Text("🎉").font(.system(size: 64))
+                    Text("All clear!")
+                        .font(.title2).bold()
+                    Text("No shaky words right now. Keep playing quizzes and any word you miss will show up here to master.")
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding()
+            } else {
+                ShakyReviewView(
+                    pack: pack,
+                    initialWords: reviewWords,
+                    onStartNextRound: { sessionID = UUID() }
+                )
+                .id(sessionID)
             }
-            .padding()
-            .navigationTitle("🔁 Shaky Words")
-        } else {
-            ShakyReviewView(words: reviewWords)
-                .navigationTitle("🔁 Shaky Words")
-                .navigationBarTitleDisplayMode(.inline)
         }
+        .navigationTitle("🔁 Shaky Words")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
-/// Shaky Words review (audit #14): a free lesson deck, like the
-/// website's review deck — hear each word, no quiz, no XP, no
-/// free-question cost. Each card auto-plays its word when it settles;
-/// the "Hear it again" button replays it. The end card is just
-/// "Review complete!" — no +25, matching the website, which returns
-/// early from evaluateCompletion for the review deck.
+/// Interactive Shaky Words mastery drill:
+/// - Hear the Nepali word + pick the right English meaning from 4 choices.
+/// - Clean first-try answer clears the word from `QuizMissed` immediately (+3 XP).
+/// - A miss or Peek reveals the answer and re-queues that word once at the end
+///   of the round so the learner proves they know it before finishing.
 struct ShakyReviewView: View {
-    let words: [Word]
-    @State private var player: AVPlayer?
-    @State private var page = 0
+    let pack: ContentPack
+    let initialWords: [Word]
+    let onStartNextRound: () -> Void
+
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("ghar.xp.total") private var totalXP = 0
+
+    @State private var queue: [Word] = []
+    @State private var index = 0
+    @State private var choices: [Word] = []
+    @State private var wrongChoiceIDs: Set<String> = []
+    @State private var solvedCurrent = false
+    @State private var peekedCurrent = false
+    @State private var requeuedIDs: Set<String> = []
+    @State private var clearedCount = 0
+    @State private var xpEarned = 0
+    @State private var finished = false
+    @State private var showConfetti = false
+    @State private var player: AVPlayer?
+
+    private var allPackWords: [Word] {
+        pack.decks.flatMap { $0.words }
+    }
+
+    private var currentWord: Word? {
+        guard index < queue.count else { return nil }
+        return queue[index]
+    }
 
     var body: some View {
-        StrictVerticalPager(pageCount: words.count + 1, page: $page) { i in
-            if i < words.count {
-                reviewCard(words[i])
+        ZStack {
+            if finished {
+                summaryView
+            } else if let word = currentWord {
+                drillView(word)
             } else {
-                VStack(spacing: 16) {
-                    Text("🎉").font(.system(size: 64))
-                    Text("Review complete!")
-                        .font(.title2).bold()
-                    Text("Nice work. Keep playing quizzes and any word you miss will show up here to practise.")
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                    Button("Done") { dismiss() }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                }
-                .padding()
+                ProgressView()
             }
-        }
-        // Auto-play the card that settles on screen — never a preloaded
-        // neighbor. Swiping away stops its audio first.
-        .onChange(of: page) { _, newPage in
-            player?.pause()
-            if newPage < words.count {
-                playWord(words[newPage])
+            if showConfetti {
+                ConfettiBurst().allowsHitTesting(false)
             }
         }
         .onAppear {
-            if let first = words.first {
-                playWord(first)
+            if queue.isEmpty {
+                queue = initialWords
+                loadCard(at: 0)
             }
+        }
+        .onDisappear {
+            player?.pause()
         }
     }
 
-    private func reviewCard(_ word: Word) -> some View {
-        VStack(spacing: 18) {
-            Spacer()
-            Text(word.devanagari)
-                .font(.system(size: 56)).bold()
-                .multilineTextAlignment(.center)
-            Text(word.romanized)
-                .font(.title3)
-                .foregroundStyle(.secondary)
-            Text(word.english)
-                .font(.headline)
-            Button(action: { playWord(word) }) {
-                Label("Hear it again", systemImage: "speaker.wave.2.fill")
-                    .font(.headline)
+    private func drillView(_ word: Word) -> some View {
+        let missCount = QuizMissed.all[word.id] ?? 1
+        return ScrollView {
+            VStack(spacing: 18) {
+                HStack {
+                    Text("Word \(min(index + 1, queue.count)) of \(queue.count)")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if clearedCount > 0 {
+                        Text("✅ \(clearedCount) cleared")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.green.opacity(0.14))
+                            .clipShape(Capsule())
+                    }
+                    Text("Missed \(missCount)×")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.orange.opacity(0.14))
+                        .clipShape(Capsule())
+                }
+
+                ProgressView(value: Double(index + (solvedCurrent ? 1 : 0)), total: Double(max(queue.count, 1)))
+                    .tint(.orange)
+
+                VStack(spacing: 10) {
+                    Text(word.devanagari)
+                        .font(.system(size: 50, weight: .bold))
+                        .multilineTextAlignment(.center)
+                    Text(word.romanized)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    HStack(spacing: 12) {
+                        Button {
+                            playWord(word)
+                        } label: {
+                            Label("Hear it", systemImage: "speaker.wave.2.fill")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+
+                        if !solvedCurrent && !peekedCurrent {
+                            Button {
+                                peekedCurrent = true
+                                playWord(word)
+                            } label: {
+                                Label("Peek", systemImage: "lightbulb.fill")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+
+                    if peekedCurrent && !solvedCurrent {
+                        Text("Hint: \(word.english)")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.orange.opacity(0.12))
+                            .clipShape(Capsule())
+                    }
+                }
+                .padding(.vertical, 16)
+                .frame(maxWidth: .infinity)
+                .background(Color(.secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 20))
+
+                Text("Pick the right meaning to clear this word:")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                VStack(spacing: 10) {
+                    ForEach(choices) { option in
+                        let isCorrect = option.id == word.id
+                        let isWrongPicked = wrongChoiceIDs.contains(option.id)
+                        Button {
+                            tapChoice(option, target: word)
+                        } label: {
+                            HStack {
+                                Text(option.english)
+                                    .font(.headline)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                if solvedCurrent && isCorrect {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.green)
+                                } else if isWrongPicked {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.red)
+                                }
+                            }
+                            .padding()
+                            .background(
+                                solvedCurrent && isCorrect
+                                    ? Color.green.opacity(0.16)
+                                    : isWrongPicked
+                                        ? Color.red.opacity(0.14)
+                                        : Color(.systemBackground)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14)
+                                    .stroke(
+                                        solvedCurrent && isCorrect
+                                            ? Color.green
+                                            : isWrongPicked ? Color.red : Color.secondary.opacity(0.22),
+                                        lineWidth: 1.5
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(solvedCurrent || isWrongPicked)
+                    }
+                }
+
+                if solvedCurrent {
+                    let cleanWin = wrongChoiceIDs.isEmpty && !peekedCurrent
+                    VStack(spacing: 10) {
+                        Text(cleanWin
+                             ? "✅ Mastered! Cleared from Shaky Words!"
+                             : "👍 Good catch! We'll check this one once more at the end.")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(cleanWin ? .green : .orange)
+                            .multilineTextAlignment(.center)
+                        Button(index + 1 < queue.count ? "Next word →" : "See results 🎉") {
+                            advance()
+                        }
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .buttonStyle(.borderedProminent)
+                        .tint(cleanWin ? .green : .orange)
+                        .controlSize(.large)
+                    }
+                    .padding(.top, 4)
+                }
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            VStack(spacing: 2) {
-                Text("Swipe")
-                    .font(.title2).bold()
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 44))
-            }
-            .foregroundStyle(.secondary)
-            Spacer()
+            .padding()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding()
+    }
+
+    private var summaryView: some View {
+        let remaining = ShakyWordsDeck.allMissed(pack: pack).count
+        return VStack(spacing: 18) {
+            Text(remaining == 0 ? "🏆" : "🎉")
+                .font(.system(size: 68))
+            Text(remaining == 0 ? "All clear! Every shaky word mastered!" : "Nice practice!")
+                .font(.title2.weight(.bold))
+                .multilineTextAlignment(.center)
+            Text(clearedCount > 0
+                 ? "You cleared \(clearedCount) shaky word\(clearedCount == 1 ? "" : "s")\(remaining > 0 ? " · \(remaining) still left to master." : "!")"
+                 : "Keep practicing — get each word right on the first try to clear it from Shaky Words.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+
+            if xpEarned > 0 {
+                Text("⭐ +\(xpEarned) XP earned")
+                    .font(.headline)
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.14))
+                    .clipShape(Capsule())
+            }
+
+            VStack(spacing: 10) {
+                if remaining > 0 {
+                    Button("Practice remaining (\(remaining)) →") {
+                        onStartNextRound()
+                    }
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.large)
+                }
+                Button("Done") { dismiss() }
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+            }
+            .padding(.top, 8)
+        }
+        .padding(24)
+    }
+
+    private func loadCard(at idx: Int) {
+        guard idx < queue.count else { return }
+        let target = queue[idx]
+        solvedCurrent = false
+        peekedCurrent = false
+        wrongChoiceIDs = []
+
+        var seenEnglish: Set<String> = [target.english.lowercased()]
+        var distractors: [Word] = []
+        for candidate in allPackWords.shuffled() {
+            let key = candidate.english.lowercased()
+            guard candidate.id != target.id, !seenEnglish.contains(key) else { continue }
+            seenEnglish.insert(key)
+            distractors.append(candidate)
+            if distractors.count == 3 { break }
+        }
+        choices = ([target] + distractors).shuffled()
+        playWord(target)
+    }
+
+    private func tapChoice(_ option: Word, target: Word) {
+        if option.id == target.id {
+            solvedCurrent = true
+            let cleanWin = wrongChoiceIDs.isEmpty && !peekedCurrent
+            if cleanWin {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                QuizMissed.clear(target.id)
+                clearedCount += 1
+                let paid = SoloGameRewards.award(game: "shaky", xp: 3, maxPaidGames: 15)
+                if paid > 0 {
+                    xpEarned += paid
+                    totalXP = UserDefaults.standard.integer(forKey: "ghar.xp.total")
+                }
+            } else {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                if !requeuedIDs.contains(target.id) {
+                    requeuedIDs.insert(target.id)
+                    queue.append(target)
+                }
+            }
+        } else {
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            wrongChoiceIDs.insert(option.id)
+            playWord(target)
+        }
+    }
+
+    private func advance() {
+        player?.pause()
+        if index + 1 < queue.count {
+            index += 1
+            loadCard(at: index)
+        } else {
+            finished = true
+            if ShakyWordsDeck.allMissed(pack: pack).isEmpty {
+                showConfetti = true
+                WinFanfare.play()
+            }
+        }
     }
 
     private func playWord(_ word: Word) {
         player?.pause()
-        // Recorded audio when the word has it; the phone's own voice
-        // otherwise, so a word is never silent in review.
         if word.hasAudio == true, let url = URL(string: GharAPI.baseURLString + word.audioUrl) {
             player = AVPlayer(url: url)
             player?.play()
@@ -5839,6 +6552,8 @@ struct QuizMenuView: View {
     @AppStorage("ghar.premium.unlocked") private var isUnlocked = false
     @AppStorage("ghar.xp.total") private var totalXP = 0
     @AppStorage("ghar.shop.owned") private var ownedData = Data()
+    @AppStorage("ghar.quiz.missed") private var missedData = Data()
+    @State private var shakyRefreshTick = 0
 
     private var ownedIDs: Set<String> {
         (try? JSONDecoder().decode(Set<String>.self, from: ownedData)) ?? []
@@ -5921,16 +6636,14 @@ struct QuizMenuView: View {
                 NavigationLink {
                     ShakyWordsView(pack: pack)
                 } label: {
-                    // The count is the whole review deck (missed +
-                    // traced-not-done + heard-not-traced), not just
-                    // the missed words — or the card says "All clear!"
-                    // while the deck still has words in it.
-                    let shakyCount = ShakyWordsDeck.build(pack: pack).count
+                    // Live count of real quiz/game misses (reacts via @AppStorage missedData + onAppear).
+                    let _ = (missedData, shakyRefreshTick)
+                    let shakyCount = ShakyWordsDeck.allMissed(pack: pack).count
                     HStack(spacing: 12) {
                         Text("🔁").font(.title2)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Shaky Words").font(.headline)
-                            Text(shakyCount == 0 ? "All clear! 🎉" : "\(shakyCount) word\(shakyCount == 1 ? "" : "s") to practise back")
+                            Text(shakyCount == 0 ? "All clear! 🎉" : "\(shakyCount) word\(shakyCount == 1 ? "" : "s") to master & clear")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -6096,6 +6809,7 @@ struct QuizMenuView: View {
             .padding()
         }
         .background(Color(.systemGroupedBackground))
+        .onAppear { shakyRefreshTick += 1 }
     }
 
     /// A single quiz-section card: emoji icon, title, how it plays, count.
@@ -6380,10 +7094,9 @@ struct QuizFeedView: View {
         // Quiz Blitz +15 only on a dedicated Blitz run (web + economy
         // spec D2) — ordinary quizzing must not drip-feed the counter.
         if blitzMode { DailyQuiz.recordSolve() }
-        // Shaky Words (Phase 5.5): a card solved after a wrong try
-        // records a miss for this word; a clean first-try solve pays
-        // one miss back off.
-        if missed { QuizMissed.noteMiss(word.id) } else { QuizMissed.noteMastered(word.id) }
+        // Shaky Words: wrong taps already recorded `noteMiss` immediately
+        // when tapped; a clean first-try solve pays one miss back off.
+        if !missed { QuizMissed.noteMastered(word.id) }
         // Non-teen: ding and move on — no praise cheer per solve
         // (Som, 2026-10-23). Teen decks keep Prakash's cheers.
         if isTeen { WinFanfare.play(teen: true) } else { QuizDing.play() }
@@ -6497,6 +7210,9 @@ struct QuizFeedCard: View {
             QuizStats.recordCorrect()
             onSolve(data.word, !wrongIDs.isEmpty)
         } else {
+            if wrongIDs.isEmpty {
+                QuizMissed.noteMiss(data.word.id)
+            }
             wrongIDs.insert(option.id)
             WrongAnswerFeedback.play(teen: isTeen)
             QuizStats.recordWrong()
@@ -6665,6 +7381,7 @@ struct LyricsQuizView: View {
         // it must not feed the Blitz counter or pay the +15 (web +
         // economy spec D2 — only a dedicated Blitz run counts).
         QuizStats.recordCorrect()
+        if !missed { QuizMissed.noteMastered(word.id) }
         // Ding, not Prakash praise: a cheer after every answer
         // would compete with the next question (Som's call,
         // 2026-10-23).
@@ -6746,6 +7463,9 @@ struct LyricsQuizCard: View {
             solved = true
             onSolve(data.word, !wrongIDs.isEmpty)
         } else {
+            if wrongIDs.isEmpty {
+                QuizMissed.noteMiss(data.word.id)
+            }
             wrongIDs.insert(option.id)
             WrongAnswerFeedback.play(teen: true)
             QuizStats.recordWrong()
@@ -6793,8 +7513,22 @@ struct QuizView: View {
     @State private var queue: [Word] = []
 
     var body: some View {
-        // Free tier: 5 quiz questions total. After that, the quiz locks.
-        if !isUnlocked && freeUsed >= 5 {
+        if blitzMode && blitzDone {
+            // Quiz Blitz finish: 5 solves, done. No endless questions.
+            VStack(spacing: 16) {
+                Text("\u{1F389}").font(.system(size: 64))
+                Text("Quiz Blitz complete!")
+                    .font(.title2).bold()
+                Text("5 questions down. See you tomorrow.")
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("Done") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+            }
+            .padding()
+        } else if !isUnlocked && freeUsed >= 5 && !solved {
+            // Free tier: 5 quiz questions total. After that, the quiz locks.
             VStack(spacing: 16) {
                 Text("🔒").font(.system(size: 56))
                 Text("You've used your 5 free questions!")
@@ -6809,20 +7543,6 @@ struct QuizView: View {
             }
             .padding()
             .sheet(isPresented: $showingPaywall) { PaywallView() }
-        } else if blitzMode && blitzDone {
-            // Quiz Blitz finish: 5 solves, done. No endless questions.
-            VStack(spacing: 16) {
-                Text("\u{1F389}").font(.system(size: 64))
-                Text("Quiz Blitz complete!")
-                    .font(.title2).bold()
-                Text("5 questions down. See you tomorrow.")
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                Button("Done") { dismiss() }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-            }
-            .padding()
         } else {
         VStack(spacing: 20) {
             Text("What did you hear?")
@@ -6913,10 +7633,11 @@ struct QuizView: View {
     /// once before anything repeats. Plus up to 3 random distractors, all
     /// shuffled. Auto-plays the word.
     private func newQuestion() {
-        // Free tier: 5 questions total. Count each new question.
-        if !isUnlocked {
-            guard freeUsed < 5 else { return }
-            freeUsed += 1
+        // Free tier: 5 solved questions total. If already at the cap,
+        // clear `solved` so the lock screen appears cleanly.
+        if !isUnlocked && freeUsed >= 5 {
+            solved = false
+            return
         }
         // Only words with recorded audio can be quiz questions —
         // a listening game with nothing to hear isn't a game.
@@ -6949,10 +7670,12 @@ struct QuizView: View {
     private func answer(_ option: Word) {
         if option.id == current?.id {
             solved = true
+            if !isUnlocked { freeUsed += 1 }
             // Anti-mash (Som's call 2026-10-19): clean first-try +5,
             // any miss on this question drops the solve to +2.
             totalXP += wrongIDs.isEmpty ? 5 : 2
             QuizStats.recordCorrect()
+            if wrongIDs.isEmpty { QuizMissed.noteMastered(option.id) }
             // The win moment: ding + confetti (no praise cheer —
             // Som, 2026-10-23).
             QuizDing.play()
@@ -6976,6 +7699,9 @@ struct QuizView: View {
                 }
             }
         } else {
+            if wrongIDs.isEmpty, let cur = current {
+                QuizMissed.noteMiss(cur.id)
+            }
             wrongIDs.insert(option.id)
             WrongAnswerFeedback.play()
             QuizStats.recordWrong()
@@ -7040,7 +7766,7 @@ struct PictureQuizView: View {
 
     var body: some View {
         // Free tier: 5 quiz questions total (shared with QuizView).
-        if !isUnlocked && freeUsed >= 5 {
+        if !isUnlocked && freeUsed >= 5 && !solved {
             VStack(spacing: 16) {
                 Text("\u{1F512}").font(.system(size: 56))
                 Text("You've used your 5 free questions!")
@@ -7152,10 +7878,10 @@ struct PictureQuizView: View {
     /// asked once before anything repeats. Refills (minus the just-asked
     /// word, so the boundary never repeats either) when the queue runs out.
     private func newQuestion() {
-        // Free tier: 5 questions total (shared with QuizView).
-        if !isUnlocked {
-            guard freeUsed < 5 else { return }
-            freeUsed += 1
+        // Free tier: 5 solved questions total (shared with QuizView).
+        if !isUnlocked && freeUsed >= 5 {
+            solved = false
+            return
         }
         let pictured = words.filter { $0.image != nil || $0.colorHex != nil }
         if queue.isEmpty {
@@ -7177,10 +7903,12 @@ struct PictureQuizView: View {
         speak(option)
         if option.id == current?.id {
             solved = true
+            if !isUnlocked { freeUsed += 1 }
             // Anti-mash (Som's call 2026-10-19): clean first-try +5,
             // any miss on this question drops the solve to +2.
             totalXP += wrongIDs.isEmpty ? 5 : 2
             QuizStats.recordCorrect()
+            if wrongIDs.isEmpty { QuizMissed.noteMastered(option.id) }
             celebrate()
             lastWin = "Picture quiz: \(option.english)"
             // No Blitz here: Picture quiz is never a dedicated Blitz
@@ -7188,6 +7916,9 @@ struct PictureQuizView: View {
             // +15 (web + economy spec D2 — only a dedicated Blitz
             // run counts).
         } else {
+            if wrongIDs.isEmpty, let cur = current {
+                QuizMissed.noteMiss(cur.id)
+            }
             wrongIDs.insert(option.id)
             WrongAnswerFeedback.play()
             QuizStats.recordWrong()
@@ -7359,10 +8090,9 @@ struct PictureQuizFeedView: View {
         // No Blitz here: Picture quiz feed is never a dedicated Blitz
         // run, so it must not feed the Blitz counter or pay the +15
         // (web + economy spec D2 — only a dedicated Blitz run counts).
-        // Shaky Words (Phase 5.5): same as the listening quiz — a
-        // card solved after a wrong try records a miss, a clean
-        // first-try solve pays one back off.
-        if missed { QuizMissed.noteMiss(word.id) } else { QuizMissed.noteMastered(word.id) }
+        // Shaky Words: wrong taps already recorded `noteMiss` immediately
+        // when tapped; a clean first-try solve pays one miss back off.
+        if !missed { QuizMissed.noteMastered(word.id) }
         celebrate()
         lastWin = "Picture quiz: \(word.english)"
     }
@@ -7473,6 +8203,9 @@ struct PictureQuizFeedCard: View {
             QuizStats.recordCorrect()
             onSolve(option, !wrongIDs.isEmpty)
         } else {
+            if wrongIDs.isEmpty {
+                QuizMissed.noteMiss(data.word.id)
+            }
             wrongIDs.insert(option.id)
             WrongAnswerFeedback.play()
             QuizStats.recordWrong()
@@ -7988,6 +8721,10 @@ struct SpriteDogView: View {
     var stage: Int = 0
 
     private var assetName: String {
+        stage >= 2 ? "bhunte_3d_big_idle" : "bhunte_3d_idle"
+    }
+
+    private var legacyAssetName: String {
         let prefix = stage >= 2 ? "dog_adult" : stage == 1 ? "dog_young" : "dog_puppy"
         if carryingBall { return "\(prefix)_ball" }
         switch pose {
@@ -7999,7 +8736,7 @@ struct SpriteDogView: View {
 
     var body: some View {
         Group {
-            if let img = myGharSprite(assetName) {
+            if let img = myGharSprite(assetName) ?? myGharSprite(legacyAssetName) {
                 img.resizable().scaledToFit()
             } else {
                 Text("🐕").font(.system(size: 60))
@@ -8088,6 +8825,7 @@ enum RoomPal {
 
 struct MyGharView: View {
     let pack: ContentPack
+    var onOpenMissions: (() -> Void)? = nil
     @AppStorage("ghar.xp.total") private var totalXP = 0
     @AppStorage("ghar.house.name") private var houseName = ""
     @AppStorage("ghar.house.roof") private var roofChoice = 0
@@ -8110,6 +8848,7 @@ struct MyGharView: View {
     @AppStorage("ghar.shop.stored") private var storedData = Data()
     @AppStorage("ghar.premium.unlocked") private var isUnlocked = false
     @State private var showingPaywall = false
+    @AppStorage("ghar.myghar.tiharNight") private var tiharNight = false
 
     /// Free tier: 3 decorations. Only items actually bought in the
     /// shop count toward the allowance. Granted items — the
@@ -8120,7 +8859,7 @@ struct MyGharView: View {
     /// decorations). Counting the intersection with shopItems
     /// excludes every granted id by construction.
     private var purchasableOwnedCount: Int {
-        ownedIDs.intersection(shopItems.map(\.id)).count
+        ownedIDs.union(storedIDs).intersection(shopItems.map(\.id)).count
     }
     // Arrange mode: drag deltas per decoration id, so kids can reposition
     // things. [x, y] pairs added on top of each item's home spot.
@@ -8152,8 +8891,9 @@ struct MyGharView: View {
     @AppStorage("ghar.dog.bonesSyncedXP") private var bonesSyncedXP = 0
     @AppStorage("ghar.dog.bonesInit") private var bonesInit = false
     @AppStorage("ghar.dog.stage") private var dogStage = 0
-    // My Ghar Rive Bhunte: the parent's handle to fire his triggers.
+    // My Ghar Rive Bhunte & Suga: imperative handles to fire their animations.
     @StateObject private var roomBhunte = BhunteRiveDriver()
+    @StateObject private var roomSuga = SugaRiveDriver()
     @State private var renamingDog = false
     @State private var dogNameDraft = ""
     @State private var dogNameError: String?
@@ -8168,13 +8908,10 @@ struct MyGharView: View {
     // the app relaunched (audit fix, 2026-10-21); SoloGameRewards
     // persists it in UserDefaults keyed by the Eastern day.
     @State private var petting = false
-    // Living-dog animation clocks, driven by Timers in startDogTimers().
+    // Living-dog state, driven by dogRoamTimer in startDogTimers().
     @State private var dogPose: DogPose = .idle
     @State private var dogSleeping = false
     @State private var dogEating = false
-    @State private var dogWalkPhase = 0.0
-    @State private var dogWagPhase = 0.0
-    @State private var dogBlinking = false
     @State private var dogFacingRight = true
     @State private var dogCarryingBall = false
     @State private var dogBounce = 0.0
@@ -8187,13 +8924,18 @@ struct MyGharView: View {
     @State private var roomSelection: RoomPal? = nil
     @State private var fetchBallX: CGFloat = 0
     @State private var fetchBallVisible = false
-    @State private var dogTimer: Timer?
     @State private var dogRoamTimer: Timer?
     // Keyboard focus for house name field — Done button dismisses it.
     @FocusState private var houseNameFocused: Bool
     // Naming sheet after adopting Suga; teach sheet for new words.
     @State private var namingBuddy = false
     @State private var teachingBuddy = false
+    @State private var talkingToSuga = false
+    @State private var showingHouseHunt = false
+    @AppStorage("ghar.househunt.found") private var houseHuntFoundData = Data()
+    @AppStorage("ghar.househunt.discovered") private var houseHuntDiscoveredData = Data()
+    @AppStorage("ghar.househunt.completedCount") private var houseHuntCompletedCount = 0
+    @AppStorage("ghar.househunt.trophyUnlocked") private var houseHuntTrophyUnlocked = false
     @State private var renamingBuddy = false
     @State private var mimickingBuddy = false
     @State private var buddyNameDraft = ""
@@ -8214,6 +8956,7 @@ struct MyGharView: View {
     // the live in-progress drag per id until the finger lifts.
     @State private var arranging = false
     @State private var dragDeltas: [String: CGSize] = [:]
+    @State private var roomStatusText: String? = nil
     // Garden sway + the feeding treat shown at Suga's beak.
     @State private var flowerSway = false
     @State private var feedEmoji: String? = nil
@@ -8328,9 +9071,10 @@ struct MyGharView: View {
         (try? JSONDecoder().decode(Set<String>.self, from: verifiedData)) ?? []
     }
 
-    /// IDs of completed missions — drives the dog unlock (all missions done).
+    /// IDs of completed missions (unioning verified) — drives the dog unlock.
     private var completedIDs: Set<String> {
-        (try? JSONDecoder().decode(Set<String>.self, from: completedData)) ?? []
+        let completed = (try? JSONDecoder().decode(Set<String>.self, from: completedData)) ?? []
+        return completed.union(verifiedIDs)
     }
 
     /// Set ids already completed (celebrated once, ever — no XP).
@@ -8417,6 +9161,23 @@ struct MyGharView: View {
         dragDeltas[id] = nil
     }
 
+    /// Reset all custom drag deltas so every decoration, trophy, and
+    /// furniture piece snaps cleanly into its non-overlapping shelf,
+    /// windowsill, wall, or floor spot around Bhunte (matches the
+    /// website's ✨ Tidy Room button).
+    private func tidyRoom() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        withAnimation(.spring(response: 0.45, dampingFraction: 0.78)) {
+            layoutData = Data()
+            dragDeltas = [:]
+        }
+        roomStatusText = "✨ Room tidied! Everything is neatly spaced around \(dogName)."
+    }
+
+    private var packMissionsDoneCount: Int {
+        pack.missions.filter { completedIDs.contains($0.id) }.count
+    }
+
     // MARK: My Ghar first-open tour
 
     /// First open ever: flag it immediately (a mid-tour quit doesn't
@@ -8424,6 +9185,12 @@ struct MyGharView: View {
     /// clone narrating.
     private func startMyGharTourIfNeeded() {
         guard !myGharToured else { return }
+        // Returning learners who already have My Ghar items (e.g. signed in on
+        // a fresh device) don't need the first-time tour.
+        if !ownedIDs.isEmpty || !storedIDs.isEmpty {
+            myGharToured = true
+            return
+        }
         myGharToured = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
             myTourStep = .room
@@ -8573,14 +9340,15 @@ struct MyGharView: View {
                     .font(.headline)
 
                 // Growth: bones grow the dog — puppy, young, big dog.
+                // When Ready to grow!, the tracker itself lets you upgrade Bhunte right here!
                 if ownedIDs.contains("dog") {
-                    VStack(spacing: 3) {
+                    VStack(spacing: 8) {
                         HStack(spacing: 8) {
-                            growthIcon("dog_puppy_standing", size: 26)
+                            growthIcon("bhunte_3d_idle", fallback: "dog_puppy_standing", size: 30)
                                 .opacity(dogStage == 0 ? 1 : 0.45)
                             ProgressView(value: growthProgress, total: 1.0)
                                 .tint(.orange)
-                            growthIcon("dog_adult_standing", size: 34)
+                            growthIcon("bhunte_3d_big_idle", fallback: "dog_adult_standing", size: 36)
                                 .opacity(dogStage == 2 ? 1 : 0.45)
                         }
                         HStack {
@@ -8588,12 +9356,47 @@ struct MyGharView: View {
                                 .font(.caption)
                                 .bold()
                             Spacer()
-                            Text(growthLabel)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            if canLevelUp {
+                                Button(action: levelUpDog) {
+                                    Text("🎉 Ready to grow! Tap to upgrade →")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .background(Color.orange)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                Text(growthLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(dogStage >= 2 ? .orange : .secondary)
+                                    .fontWeight(dogStage >= 2 ? .semibold : .regular)
+                            }
+                        }
+                        if canLevelUp {
+                            Button(action: levelUpDog) {
+                                Text("✨ Grow \(dogName) to \(nextStageName)!")
+                                    .font(.subheadline.weight(.bold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
                         }
                     }
+                    .padding(canLevelUp ? 12 : 0)
+                    .background(canLevelUp ? Color.orange.opacity(0.10) : Color.clear)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(canLevelUp ? Color.orange.opacity(0.5) : Color.clear, lineWidth: 1.5)
+                    )
                     .padding(.horizontal, 20)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if canLevelUp { levelUpDog() }
+                    }
                 }
                 // How it all works: one plain line, no guessing.
                 Text("🎯 Missions +10 · 🎤 Verified +25 · 🎮 Quiz +5")
@@ -8626,43 +9429,10 @@ struct MyGharView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
 
-                // The house scene: a Himalayan morning — sun, clouds, snowy
-                // peaks, and your ghar with its tiered roof.
-                // Mystery treasures: earned from the gift box, displayed on
-                // a shelf above the house. Tap one to hear its Nepali name.
-                let mysteryOwned = mysteryBoxPrizes.filter { ownedIDs.contains($0.id) }
-                if !mysteryOwned.isEmpty {
-                    VStack(spacing: 8) {
-                        Text("🎁 Mystery Treasures")
-                            .font(.headline)
-                        HStack(spacing: 16) {
-                            ForEach(mysteryOwned) { item in
-                                Button(action: { sayDecoration(id: item.id, nepali: item.nameNe, romanized: item.romanized) }) {
-                                    VStack(spacing: 4) {
-                                        AsyncImage(url: URL(string: GharAPI.baseURLString + "/images/nepal-v1/mystery_\(item.id).jpg")) { phase in
-                                            if case .success(let image) = phase {
-                                                image.resizable().scaledToFit()
-                                            } else {
-                                                Text(item.icon)
-                                                    .font(.system(size: 40))
-                                            }
-                                        }
-                                        .frame(width: 56, height: 56)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                                        Text(item.nameNe)
-                                            .font(.caption)
-                                            .bold()
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding()
-                        .background(.purple.opacity(0.08))
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                    }
-                    .padding(.horizontal)
-                }
+                // Hero feature: Bhunte's AR House Hunt sits right at the top of My Ghar!
+                houseHuntHeroCard
+
+                // The house scene: a cozy Nepali interior with Bhunte & decorations.
                 ZStack {
                     // The room: a cozy Nepali interior in generated art.
                     // The dog and the decorations live inside it now.
@@ -8718,16 +9488,16 @@ struct MyGharView: View {
                     // The Himalayas, framed big on the wall.
                     mountainRange
 
-                    // A carved door panel standing by the window.
+                    // A carved door panel standing on the left floor.
                     if ownedIDs.contains("door") {
-                        deco("door", size: 76)
-                            .offset(placedOffset("door", x: -122, y: 116))
+                        deco("door", size: 70)
+                            .offset(placedOffset("door", x: -104, y: 100))
                             .arrange("door", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
                     }
 
-                    // The diyo glows at the rug's edge.
+                    // The diyo glows neatly on the top wooden cabinet shelf.
                     diyo
-                        .offset(placedOffset("diyo", x: -112, y: 146))
+                        .offset(placedOffset("diyo", x: -100, y: -68))
                         .arrange("diyo", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
                         .scaleEffect(poppedID == "diyo" ? 1.35 : 1.0)
                         .onTapGesture {
@@ -8740,9 +9510,9 @@ struct MyGharView: View {
                     // On the shelves and walls: garland, bell, prizes.
                     bodyDeco
 
-                    // Suga perches on the middle shelf — tap him to talk.
+                    // Suga perches on the right side — tap him to talk.
                     buddy
-                        .offset(placedOffset("buddy", x: 108, y: 100))
+                        .offset(placedOffset("buddy", x: 118, y: 78))
                         .arrange("buddy", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
                         .onTapGesture {
                             if ownedIDs.contains("buddy") {
@@ -8762,9 +9532,84 @@ struct MyGharView: View {
 
                     // The yard and sky: bought decorations around the house.
                     sceneDeco
+
+                    // Living Tihar Night lighting: warm indigo dusk + amber diyo glow.
+                    if tiharNight {
+                        Color.indigo.opacity(0.28)
+                            .allowsHitTesting(false)
+                        RadialGradient(
+                            colors: [.orange.opacity(0.42), .yellow.opacity(0.15), .clear],
+                            center: .bottomLeading,
+                            startRadius: 8,
+                            endRadius: 210
+                        )
+                        .allowsHitTesting(false)
+                    }
                 }
+                .frame(width: stageW, height: stageH)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
                 .id("myghar.room")
+                .overlay(alignment: .topTrailing) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.4)) {
+                            tiharNight.toggle()
+                        }
+                    } label: {
+                        Text(tiharNight ? "🪔 Tihar Night" : "☀️ Day")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(10)
+                }
                 .overlay(RoundedRectangle(cornerRadius: 16).stroke(myTourStep == .room ? Color.orange : Color.clear, lineWidth: 3))
+
+                // Locked Bhunte preview banner (when the kid hasn't finished
+                // all 10 pack missions yet — matches myghar.html).
+                if !ownedIDs.contains("dog") {
+                    HStack(spacing: 12) {
+                        Group {
+                            if let img = myGharSprite("bhunte_3d_idle") {
+                                img.resizable().scaledToFit()
+                            } else {
+                                Text("🐶").font(.title)
+                            }
+                        }
+                        .frame(width: 48, height: 48)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("🔒 \(dogName) is waiting!")
+                                .font(.subheadline.weight(.bold))
+                            Text("Finish all \(pack.missions.count) missions to unlock your live 3D dog (\(packMissionsDoneCount) of \(pack.missions.count) done).")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        if let onOpenMissions {
+                            Button("Missions", action: onOpenMissions)
+                                .font(.caption.weight(.bold))
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                                .controlSize(.small)
+                        }
+                    }
+                    .padding(12)
+                    .background(Color.orange.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .padding(.horizontal)
+                } else if dogSleeping {
+                    Text("💤 \(dogName) is sleeping… tap him to wake him up!")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                } else if let roomStatusText {
+                    Text(roomStatusText)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
+                }
 
                 // Pal action bar: appears under the room when you tap
                 // Bhunte or Suga IN the room, so the buttons and the
@@ -8790,11 +9635,13 @@ struct MyGharView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 if sel == .parrot {
+                                    palChip("Talk", icon: "waveform", cost: "+5 XP") { talkingToSuga = true }
                                     palChip("Feed", icon: "fork.knife", cost: "5 XP", disabled: totalXP < 5) { feedBuddy() }
                                     palChip("Teach", icon: "graduationcap", cost: "10 XP", disabled: totalXP < 10) { teachingBuddy = true }
                                     palChip("Mimic", icon: "mic.fill", cost: "20 XP", disabled: totalXP < 20) { startMimic() }
                                     palChip("Rename", icon: "pencil", cost: "25 XP", disabled: totalXP < 25) { renamingBuddy = true }
                                 } else {
+                                    palChip("House Hunt", icon: "camera.viewfinder", cost: "AR · +5 XP") { showingHouseHunt = true }
                                     palChip("Pet", icon: "hand.raised.fill", cost: "free") { petDog() }
                                     palChip(dogSleeping ? "Wake up" : "Sleep", icon: "moon.fill", cost: "free") {
                                         if dogSleeping {
@@ -8925,26 +9772,11 @@ struct MyGharView: View {
                     }
                 }
 
-                // Arrange mode: drag anything in the scene to move it.
-                // Spots are saved, so the house keeps your layout.
-                // Pushed to the side so it doesn't cover the dog's spot.
-                HStack {
-                    Spacer()
-                    VStack(spacing: 4) {
-                        Button(arranging ? "Done arranging" : "🔀 Arrange house") {
-                            arranging.toggle()
-                        }
-                        .font(.caption)
-                        .buttonStyle(.bordered)
-                        .id("myghar.arrange")
-                        .background(myTourStep == .arrange ? Color.orange.opacity(0.25) : Color.clear)
-                        if arranging {
-                            Text("Drag decorations to move them — taps still make them talk!")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
+                // Arrange & Tidy Room controls (extracted for fast type-checking).
+                roomControlsBar
+
+                // Mystery Treasures shelf (moved below the room so House Hunt leads at top).
+                mysteryTreasuresShelf
 
                 // Suga's corner: feed him, teach him words. Only shows
                 // once he's adopted from the shop. Collapsible like the shop.
@@ -9507,6 +10339,16 @@ struct MyGharView: View {
                 }
             }
         }
+        .sheet(isPresented: $talkingToSuga) {
+            TalkToSugaView(
+                words: allWords,
+                taughtIDs: taughtIDs,
+                parrotName: buddyDisplayName
+            )
+        }
+        .fullScreenCover(isPresented: $showingHouseHunt) {
+            HouseHuntView(dogStage: dogStage, dogName: dogName)
+        }
         // Teach sheet: pick any word from the pack, 10 XP, Suga learns it.
         .sheet(isPresented: $teachingBuddy) {
             NavigationStack {
@@ -9654,6 +10496,7 @@ struct MyGharView: View {
     }
 
     private func buddyTalk() {
+        roomSuga.talk(duration: 1.6)
         // (nepali, romanized, audioUrl, hasAudio, prePitchedFile)
         // The two staples ship as pre-pitched files (rendered once,
         // perfectly); taught words go through the pitch engine.
@@ -9699,6 +10542,7 @@ struct MyGharView: View {
         let foods = ["🍎", "🍌", "🌽", "🍇"]
         let yum = foods.randomElement() ?? "🍎"
         withAnimation { feedEmoji = yum }
+        roomSuga.eat(duration: 2.2)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
             withAnimation { feedEmoji = nil }
         }
@@ -9886,13 +10730,13 @@ struct MyGharView: View {
         var changed = false
         for item in exclusiveItems {
             let need = exclusiveNeed[item.id] ?? Int.max
-            if verifiedIDs.count >= need && !ids.contains(item.id) {
+            if verifiedIDs.count >= need && !ids.contains(item.id) && !storedIDs.contains(item.id) {
                 ids.insert(item.id)
                 changed = true
                 lastWin = "\(item.nameEn) earned! 🏆"
             }
         }
-        for (id, need) in QuizStickers.thresholds where QuizStats.correctTotal >= need && !ids.contains(id) {
+        for (id, need) in QuizStickers.thresholds where QuizStats.correctTotal >= need && !ids.contains(id) && !storedIDs.contains(id) {
             ids.insert(id)
             changed = true
             if let item = exclusiveItems.first(where: { $0.id == id }) {
@@ -10000,12 +10844,13 @@ struct MyGharView: View {
         }
     }
 
-    /// Feed the dog (the website's eat pose, free, just for fun).
-    /// Shows Bhunte eating for ~3s, then back to the Rive dog.
+    /// Feed the dog: triggers Bhunte's native 3D Rive Eat animation
+    /// right on the rug (with floating treat cue) for ~3s.
     private func feedDog() {
         guard !dogSleeping, !dogEating, !fetching else { return }
         dogPose = .idle
         dogEating = true
+        roomBhunte.eat()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
             self.dogEating = false
         }
@@ -10067,20 +10912,21 @@ struct MyGharView: View {
         fetching = true
         _ = SoloGameRewards.award(game: "fetch", xp: 2, maxPaidGames: 5)
         let home = dogRoamX // wherever the dog happens to be
-        // Ball flies out.
+        let throwDx: CGFloat = home > 10 ? -64 : 64
+        // Ball flies out along the open rug.
         fetchBallVisible = true
         fetchBallX = 0
-        withAnimation(.easeOut(duration: 0.5)) { fetchBallX = 80 }
+        withAnimation(.easeOut(duration: 0.5)) { fetchBallX = throwDx }
         // Dog runs to the ball...
-        dogFacingRight = true
+        dogFacingRight = throwDx > 0
         dogPose = .walking
-        withAnimation(.easeInOut(duration: 0.9)) { dogRoamX = home + 80 }
+        withAnimation(.easeInOut(duration: 0.9)) { dogRoamX = home + throwDx }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
             // ...grabs it (ball vanishes into mouth)...
             self.dogCarryingBall = true
             self.fetchBallVisible = false
             // ...and carries it home.
-            self.dogFacingRight = false
+            self.dogFacingRight = throwDx < 0
             withAnimation(.easeInOut(duration: 0.9)) { self.dogRoamX = home }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
@@ -10112,24 +10958,13 @@ struct MyGharView: View {
 
     // MARK: - Living-dog timers
 
-    /// Starts the animation clocks: tail wag + walk cycle + blinks,
-    /// plus a roam timer so the dog wanders the yard on its own.
+    /// Starts the roam timer so Bhunte wanders the room on his own.
+    /// (Rive handles idle breathing, blinking, and tail wag natively.)
     private func startDogTimers() {
         stopDogTimers()
-        dogTimer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { _ in
-            dogWagPhase += 0.35
-            if dogPose == .walking { dogWalkPhase += 0.5 }
-            // Random blink.
-            if Int.random(in: 0..<70) == 0 {
-                dogBlinking = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    dogBlinking = false
-                }
-            }
-        }
         dogRoamTimer = Timer.scheduledTimer(withTimeInterval: 9, repeats: true) { _ in
             guard ownedIDs.contains("dog"), dogPose == .idle, !fetching, !dogSleeping, !dogEating else { return }
-            let target = CGFloat.random(in: -70...30)
+            let target = CGFloat.random(in: -42...42)
             dogFacingRight = target > dogRoamX
             dogPose = .walking
             withAnimation(.easeInOut(duration: 1.4)) { dogRoamX = target }
@@ -10140,8 +10975,6 @@ struct MyGharView: View {
     }
 
     private func stopDogTimers() {
-        dogTimer?.invalidate()
-        dogTimer = nil
         dogRoamTimer?.invalidate()
         dogRoamTimer = nil
     }
@@ -10215,9 +11048,9 @@ struct MyGharView: View {
     /// backend, emoji while it loads. Callers wrap it in
     /// `if ownedIDs.contains(...)` and position it.
     /// A small dog-growth icon for the progress bar.
-    private func growthIcon(_ name: String, size: CGFloat) -> some View {
+    private func growthIcon(_ name: String, fallback: String? = nil, size: CGFloat) -> some View {
         Group {
-            if let img = myGharSprite(name) {
+            if let img = myGharSprite(name) ?? (fallback.flatMap { myGharSprite($0) }) {
                 img.resizable().scaledToFit()
             } else {
                 Text("🐕").font(.system(size: size * 0.7))
@@ -10383,68 +11216,241 @@ struct MyGharView: View {
         }
     }
 
-    /// The living dog in the room, extracted as its own view so the
-    /// compiler can type-check the room. (The whole room as one
-    /// expression was too complex — "unable to type-check in
-    /// reasonable time" at the feed emoji, 2026-12-03.)
+    private var houseHuntFoundCount: Int {
+        ((try? JSONDecoder().decode(Set<String>.self, from: houseHuntFoundData)) ?? []).count
+    }
+
+    private var houseHuntDiscoveredCount: Int {
+        ((try? JSONDecoder().decode(Set<String>.self, from: houseHuntDiscoveredData)) ?? []).count
+    }
+
+    private var houseHuntHeroCard: some View {
+        Button {
+            showingHouseHunt = true
+        } label: {
+            HStack(spacing: 14) {
+                Group {
+                    if let img = myGharSprite("bhunte_3d_avatar") {
+                        img.resizable().scaledToFit()
+                    } else {
+                        Text("🐶").font(.system(size: 40))
+                    }
+                }
+                .frame(width: 66, height: 66)
+                .background(Color.white.opacity(0.24))
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text("AR · LIVE")
+                            .font(.caption2.weight(.heavy))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(.white)
+                            .clipShape(Capsule())
+                        if houseHuntCompletedCount > 0 {
+                            Text("🏆 ×\(houseHuntCompletedCount)")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.black.opacity(0.22))
+                                .clipShape(Capsule())
+                        } else {
+                            Text("🏠 \(houseHuntFoundCount)/10")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.black.opacity(0.22))
+                                .clipShape(Capsule())
+                        }
+                        if houseHuntDiscoveredCount > 0 {
+                            Text("📖 \(houseHuntDiscoveredCount)/127")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.black.opacity(0.22))
+                                .clipShape(Capsule())
+                        }
+                    }
+
+                    Text("\(dogName)'s House Hunt · घर खोज")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+
+                    Text("Point at things in your room to learn Nepali · Find 10 for +100 XP, +20 🦴 & a 🏆 Trophy!")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.92))
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "camera.viewfinder")
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(10)
+                    .background(Color.white.opacity(0.22))
+                    .clipShape(Circle())
+            }
+            .padding(14)
+            .background(
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.96, green: 0.45, blue: 0.12),
+                        Color(red: 0.90, green: 0.30, blue: 0.22)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 18))
+            .shadow(color: .orange.opacity(0.32), radius: 10, y: 5)
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal)
+    }
+
+    @ViewBuilder
+    private var mysteryTreasuresShelf: some View {
+        let mysteryOwned = mysteryBoxPrizes.filter { ownedIDs.contains($0.id) }
+        if !mysteryOwned.isEmpty {
+            VStack(spacing: 8) {
+                Text("🎁 Mystery Treasures")
+                    .font(.headline)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 16) {
+                        ForEach(mysteryOwned) { item in
+                            Button(action: { sayDecoration(id: item.id, nepali: item.nameNe, romanized: item.romanized) }) {
+                                VStack(spacing: 4) {
+                                    AsyncImage(url: URL(string: GharAPI.baseURLString + "/images/nepal-v1/mystery_\(item.id).jpg")) { phase in
+                                        if case .success(let image) = phase {
+                                            image.resizable().scaledToFit()
+                                        } else {
+                                            Text(item.icon)
+                                                .font(.system(size: 40))
+                                        }
+                                    }
+                                    .frame(width: 56, height: 56)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    Text(item.nameNe)
+                                        .font(.caption)
+                                        .bold()
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding()
+                }
+                .background(.purple.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+            .padding(.horizontal)
+        }
+    }
+
+    private var roomControlsBar: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 10) {
+                Spacer()
+                Button {
+                    tidyRoom()
+                } label: {
+                    Text("✨ Tidy Room")
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .tint(.orange)
+                Button(arranging ? "✅ Done arranging" : "🔀 Arrange house") {
+                    arranging.toggle()
+                    if arranging { roomStatusText = nil }
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .id("myghar.arrange")
+                .background(myTourStep == .arrange ? Color.orange.opacity(0.25) : Color.clear)
+            }
+            .padding(.horizontal)
+            if arranging {
+                Text("Drag decorations to move them, or tap ✨ Tidy Room to organize everything neatly!")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// Stage-scaled square size for the 1:1 3D Rive Bhunte artboard so
+    /// paws sit firmly planted on the patterned rug at every growth stage.
+    private var dogRoomSize: CGFloat {
+        (dogStage >= 2 ? 142 : dogStage == 1 ? 128 : 116) * stageK
+    }
+
+    /// The living 3D Rive dog in the room, extracted as its own view so the
+    /// compiler can type-check the room. Drives Idle, Walk, Sleep, Eat, Pet,
+    /// and Celebrate natively inside the Rive "Pet" state machine without
+    /// swapping to static 2D images.
     private var roomDogView: some View {
         Group {
             if ownedIDs.contains("dog") {
                 ZStack {
-                    if dogEating {
-                        // Feed (the website's eat pose): the SAME
-                        // Bhunte, eating — a still picture for ~3s,
-                        // then back to the Rive dog.
-                        Group {
-                            if let eatImg = myGharSprite(dogStage >= 2 ? "bhunte_grownup_eat" : "bhunte_eat") {
-                                eatImg.resizable().scaledToFit()
-                            } else {
-                                Text("🍽️").font(.system(size: 60))
-                            }
-                        }
-                    } else if dogSleeping {
-                        // Sleep (the website's pose): the SAME
-                        // Bhunte, asleep — a still picture, not
-                        // the Rive canvas. Stays asleep until
-                        // tapped awake.
-                        Group {
-                            if let sleepImg = myGharSprite(dogStage >= 2 ? "bhunte_grownup_sleep" : "bhunte_sleep") {
-                                sleepImg.resizable().scaledToFit()
-                            } else {
-                                Text("💤").font(.system(size: 60))
-                            }
-                        }
-                        .onTapGesture { dogSleeping = false }
-                    } else {
-                        RiveBhunteView(stage: dogStage, driver: roomBhunte, onTap: {
-                            petDog()
-                            poke("dog")
+                    RiveBhunteView(stage: dogStage, driver: roomBhunte, onTap: {
+                        if dogSleeping {
+                            dogSleeping = false
+                            dogTalk()
                             if !arranging { roomSelection = .dog }
-                        })
-                        .overlay {
-                            // Ball in mouth while fetching: the
-                            // Rive file has no carry input, so
-                            // the ball rides as a SwiftUI overlay
-                            // at the snout while he carries it.
-                            if dogCarryingBall {
-                                Text("🎾")
-                                    .font(.system(size: 24 * stageK))
-                                    .offset(x: 36, y: -52)
-                            }
+                        } else {
+                            petDog()
+                            if !arranging { roomSelection = .dog }
+                        }
+                    })
+                    .scaleEffect(x: dogFacingRight ? 1 : -1, y: 1)
+                    .overlay {
+                        // Ball in mouth while fetching: rides near the snout
+                        // on whichever side Bhunte is facing.
+                        if dogCarryingBall {
+                            Text("🎾")
+                                .font(.system(size: 22 * stageK))
+                                .offset(x: (dogFacingRight ? 34 : -34) * stageK, y: 4 * stageK)
+                        }
+                    }
+                    .overlay(alignment: .top) {
+                        if dogSleeping {
+                            Text("💤")
+                                .font(.system(size: 22 * stageK))
+                                .offset(y: -8 * stageK)
+                                .allowsHitTesting(false)
+                        } else if dogEating {
+                            Text("🍖 🦴 ✨")
+                                .font(.system(size: 16 * stageK))
+                                .offset(y: -10 * stageK)
+                                .allowsHitTesting(false)
+                        } else if petting {
+                            Text("❤️ 🐾 ✨")
+                                .font(.system(size: 16 * stageK))
+                                .offset(y: -10 * stageK)
+                                .allowsHitTesting(false)
                         }
                     }
                 }
                 .id(dogStage)
-                .frame(width: 118 * stageK, height: 168 * stageK)
+                .frame(width: dogRoomSize, height: dogRoomSize)
                 .rotationEffect(.degrees(dogSpinDegrees))
-                .offset(placedOffset("dog", x: -14 + dogRoamX, y: 110 + (poppedID == "dog" ? -12 : 0) - dogBounce * 22))
+                .offset(placedOffset("dog", x: -4 + dogRoamX, y: 110 - dogBounce * 22))
                 .arrange("dog", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
-                .onChange(of: dogPose) { roomBhunte.setWalk(dogPose == .walking) }
-                // Fetch ball: flies out, the dog carries it back.
+                .onChange(of: dogPose) { _, pose in roomBhunte.setWalk(pose == .walking) }
+                .onChange(of: dogSleeping) { _, sleeping in roomBhunte.setSleep(sleeping) }
+                // Fetch ball: flies out along the rug, the dog carries it back.
                 if fetchBallVisible {
                     Text("🎾")
-                        .font(.system(size: 26 * stageK))
-                        .offset(placedOffset("dog", x: -14 + dogRoamX + fetchBallX, y: 90))
+                        .font(.system(size: 24 * stageK))
+                        .offset(placedOffset("dog", x: -4 + dogRoamX + fetchBallX, y: 132))
                         .transition(.scale)
                 }
             }
@@ -10458,122 +11464,141 @@ struct MyGharView: View {
             if let emoji = feedEmoji {
                 Text(emoji)
                     .font(.system(size: 30))
-                    .offset(placedOffset("buddy", x: 126, y: 13))
+                    .offset(placedOffset("buddy", x: 134, y: -8))
                     .transition(.scale.combined(with: .opacity))
             }
         }
     }
 
-    /// The yard and sky: bought decorations placed around the house.
+    /// The floor perimeter and upper sky decorations, cleanly spaced around
+    /// Bhunte's open center rug so ✨ Tidy Room produces zero messy pile-ups.
     private var sceneDeco: some View {
         Group {
             if ownedIDs.contains("changa") {
-                deco("changa", size: 40)
-                    .offset(placedOffset("changa", x: 102, y: -128))
+                deco("changa", size: 36)
+                    .offset(placedOffset("changa", x: 48, y: -134))
                     .arrange("changa", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
+            if houseHuntTrophyUnlocked || houseHuntCompletedCount > 0 {
+                Group {
+                    if let img = myGharSprite("explorer_trophy") {
+                        img.resizable().scaledToFit()
+                            .frame(width: 44 * stageK, height: 44 * stageK)
+                    } else {
+                        Text("🏆").font(.system(size: 32 * stageK))
+                    }
+                }
+                .shadow(color: .orange.opacity(0.45), radius: 5, y: 2)
+                .scaleEffect(poppedID == "explorer_trophy" ? 1.24 : 1.0)
+                .offset(placedOffset("explorer_trophy", x: 96, y: -16))
+                .arrange("explorer_trophy", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
+                .onTapGesture {
+                    guard !arranging else { return }
+                    poke("explorer_trophy")
+                    WinFanfare.play()
+                    roomStatusText = "🏆 House Explorer Trophy! (\(houseHuntCompletedCount) hunt\(houseHuntCompletedCount == 1 ? "" : "s") completed)"
+                }
+            }
             if ownedIDs.contains("mandir") {
-                deco("mandir", size: 46)
-                    .offset(placedOffset("mandir", x: -106, y: -24))
+                deco("mandir", size: 42)
+                    .offset(placedOffset("mandir", x: -74, y: 98))
                     .arrange("mandir", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("tulsi") {
-                deco("tulsi", size: 46)
-                    .offset(placedOffset("tulsi", x: 97, y: -30))
+                deco("tulsi", size: 36)
+                    .offset(placedOffset("tulsi", x: 112, y: 176))
                     .arrange("tulsi", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("jamara") {
-                deco("jamara", size: 38)
-                    .offset(placedOffset("jamara", x: -76, y: 166))
+                deco("jamara", size: 32)
+                    .offset(placedOffset("jamara", x: 138, y: 184))
                     .arrange("jamara", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("sayapatri") {
-                deco("sayapatri", size: 42)
-                    .offset(placedOffset("sayapatri", x: 94, y: 164))
+                deco("sayapatri", size: 34)
+                    .offset(placedOffset("sayapatri", x: 56, y: 178))
                     .arrange("sayapatri", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("goldsoccerball") {
-                deco("goldsoccerball", size: 40)
-                    .offset(placedOffset("goldsoccerball", x: 34, y: 156))
+                deco("goldsoccerball", size: 32)
+                    .offset(placedOffset("goldsoccerball", x: 44, y: 184))
                     .arrange("goldsoccerball", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("guitar") {
-                deco("guitar", size: 46)
-                    .offset(placedOffset("guitar", x: -46, y: 148))
+                deco("guitar", size: 40)
+                    .offset(placedOffset("guitar", x: -76, y: 140))
                     .arrange("guitar", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("sneakers") {
-                deco("sneakers", size: 38)
-                    .offset(placedOffset("sneakers", x: 64, y: 136))
+                deco("sneakers", size: 32)
+                    .offset(placedOffset("sneakers", x: 68, y: 142))
                     .arrange("sneakers", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("skateboard") {
-                deco("skateboard", size: 48)
-                    .offset(placedOffset("skateboard", x: 130, y: 170))
+                deco("skateboard", size: 38)
+                    .offset(placedOffset("skateboard", x: -88, y: 158))
                     .arrange("skateboard", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("headphones") {
-                deco("headphones", size: 36)
-                    .offset(placedOffset("headphones", x: -110, y: 150))
+                deco("headphones", size: 30)
+                    .offset(placedOffset("headphones", x: -46, y: 42))
                     .arrange("headphones", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("sunglasses") {
-                deco("sunglasses", size: 34)
-                    .offset(placedOffset("sunglasses", x: 104, y: 128))
+                deco("sunglasses", size: 30)
+                    .offset(placedOffset("sunglasses", x: 24, y: 42))
                     .arrange("sunglasses", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("camera") {
-                deco("camera", size: 36)
-                    .offset(placedOffset("camera", x: -8, y: 168))
+                deco("camera", size: 30)
+                    .offset(placedOffset("camera", x: 88, y: 36))
                     .arrange("camera", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("basketball") {
-                deco("basketball", size: 38)
-                    .offset(placedOffset("basketball", x: 78, y: 158))
+                deco("basketball", size: 32)
+                    .offset(placedOffset("basketball", x: 100, y: 150))
                     .arrange("basketball", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("controller") {
-                deco("controller", size: 38)
-                    .offset(placedOffset("controller", x: -84, y: 118))
+                deco("controller", size: 32)
+                    .offset(placedOffset("controller", x: -44, y: 72))
                     .arrange("controller", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
-            // Mystery Box treasures: winnable for ages, but they had
-            // NO room blocks — owned, yet nowhere to live in the
-            // house (Som's report, 2026-10-23). Now they render and
-            // arrange like every other decoration.
+            // Mystery Box treasures: distributed cleanly across shelf 3,
+            // walls, and floor perimeter (matching shop-data.js).
             if ownedIDs.contains("guleyli") {
-                deco("guleyli", size: 36)
-                    .offset(placedOffset("guleyli", x: -128, y: 96))
+                deco("guleyli", size: 30)
+                    .offset(placedOffset("guleyli", x: 28, y: 184))
                     .arrange("guleyli", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("nanglo") {
-                deco("nanglo", size: 44)
-                    .offset(placedOffset("nanglo", x: -60, y: 176))
+                deco("nanglo", size: 36)
+                    .offset(placedOffset("nanglo", x: -44, y: 184))
                     .arrange("nanglo", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("charkha") {
-                deco("charkha", size: 46)
-                    .offset(placedOffset("charkha", x: 140, y: 96))
+                deco("charkha", size: 38)
+                    .offset(placedOffset("charkha", x: -136, y: 176))
                     .arrange("charkha", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("khukuri") {
-                deco("khukuri", size: 40)
-                    .offset(placedOffset("khukuri", x: -140, y: -8))
+                deco("khukuri", size: 34)
+                    .offset(placedOffset("khukuri", x: -46, y: -88))
                     .arrange("khukuri", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("sarangi") {
-                deco("sarangi", size: 44)
-                    .offset(placedOffset("sarangi", x: 146, y: 30))
+                deco("sarangi", size: 38)
+                    .offset(placedOffset("sarangi", x: 56, y: 26))
                     .arrange("sarangi", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("karuwa") {
-                deco("karuwa", size: 36)
-                    .offset(placedOffset("karuwa", x: -96, y: 168))
+                deco("karuwa", size: 32)
+                    .offset(placedOffset("karuwa", x: -102, y: 56))
                     .arrange("karuwa", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("rangoli") {
                 rangoli
-                    .offset(placedOffset("rangoli", x: -8, y: 16))
+                    .offset(placedOffset("rangoli", x: 0, y: 176))
                     .arrange("rangoli", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
                     .scaleEffect(poppedID == "rangoli" ? 1.2 : 1.0)
                     .onTapGesture {
@@ -10581,92 +11606,92 @@ struct MyGharView: View {
                         poke("rangoli")
                     }
             }
-            // Web-only items, ported in Phase 3 (unified catalog). Emoji
-            // rendering; spots converted from the web room's fractions.
-            // The yard is crowded now — kids can drag them in Arrange mode.
+            // Unified catalog items: placed across cabinet shelves, floor
+            // perimeter, and walls (matching the web Tidy Room layout).
             if ownedIDs.contains("chautari") {
-                deco("chautari", size: 48)
-                    .offset(placedOffset("chautari", x: -140, y: 120))
+                deco("chautari", size: 42)
+                    .offset(placedOffset("chautari", x: -134, y: 102))
                     .arrange("chautari", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("garden") {
-                deco("garden", size: 44)
-                    .offset(placedOffset("garden", x: -118, y: 168))
+                deco("garden", size: 38)
+                    .offset(placedOffset("garden", x: -72, y: 178))
                     .arrange("garden", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("sofa") {
-                deco("sofa", size: 48)
-                    .offset(placedOffset("sofa", x: 12, y: 148))
+                deco("sofa", size: 44)
+                    .offset(placedOffset("sofa", x: 78, y: 114))
                     .arrange("sofa", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("bed") {
-                deco("bed", size: 50)
-                    .offset(placedOffset("bed", x: -104, y: 138))
+                deco("bed", size: 44)
+                    .offset(placedOffset("bed", x: -124, y: 142))
                     .arrange("bed", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("kursi") {
-                deco("kursi", size: 36)
-                    .offset(placedOffset("kursi", x: 62, y: 146))
+                deco("kursi", size: 34)
+                    .offset(placedOffset("kursi", x: 120, y: 132))
                     .arrange("kursi", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("kitab") {
-                deco("kitab", size: 38)
-                    .offset(placedOffset("kitab", x: -62, y: 160))
+                deco("kitab", size: 30)
+                    .offset(placedOffset("kitab", x: -72, y: -6))
                     .arrange("kitab", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("madal") {
-                deco("madal", size: 38)
-                    .offset(placedOffset("madal", x: 100, y: 150))
+                deco("madal", size: 34)
+                    .offset(placedOffset("madal", x: 84, y: 164))
                     .arrange("madal", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("chiya") {
-                deco("chiya", size: 34)
-                    .offset(placedOffset("chiya", x: 25, y: 168))
+                deco("chiya", size: 28)
+                    .offset(placedOffset("chiya", x: -72, y: 56))
                     .arrange("chiya", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("khelauna") {
-                deco("khelauna", size: 36)
-                    .offset(placedOffset("khelauna", x: -31, y: 160))
+                deco("khelauna", size: 30)
+                    .offset(placedOffset("khelauna", x: -18, y: 184))
                     .arrange("khelauna", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("football") {
-                deco("football", size: 34)
-                    .offset(placedOffset("football", x: 31, y: 176))
+                deco("football", size: 30)
+                    .offset(placedOffset("football", x: 44, y: 162))
                     .arrange("football", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("hatti") {
-                deco("hatti", size: 46)
-                    .offset(placedOffset("hatti", x: -130, y: 144))
+                deco("hatti", size: 38)
+                    .offset(placedOffset("hatti", x: -104, y: 176))
                     .arrange("hatti", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("mayur") {
-                deco("mayur", size: 40)
-                    .offset(placedOffset("mayur", x: 136, y: 144))
+                deco("mayur", size: 36)
+                    .offset(placedOffset("mayur", x: 138, y: 158))
                     .arrange("mayur", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
         }
     }
 
-    /// On the house body: garland on the door, bell hanging by the roof,
-    /// and the Prove-it prizes (golden diyo, star badge, crown).
+    /// On the wooden cabinet shelves, windowsill, and walls: trophies,
+    /// garlands, temple bell, quiz stickers, and wall/shelf accents.
     private var bodyDeco: some View {
         Group {
             if ownedIDs.contains("mala") {
-                deco("mala", size: 58)
-                    .offset(placedOffset("mala", x: -104, y: -132))
+                deco("mala", size: 46)
+                    .offset(placedOffset("mala", x: -104, y: -134))
                     .arrange("mala", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("ghanta") {
                 VStack(spacing: 0) {
-                    Rectangle().fill(.gray).frame(width: 4, height: 22)
-                    deco("ghanta", size: 34)
+                    Rectangle().fill(.gray).frame(width: 4, height: 18)
+                    deco("ghanta", size: 30)
                 }
-                .offset(placedOffset("ghanta", x: 104, y: -52))
+                .offset(placedOffset("ghanta", x: 56, y: -96))
                 .arrange("ghanta", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
+            // Wooden trophy cabinet left column: 3 shelves (top, middle, bottom).
             if ownedIDs.contains("goldenDiyo") {
                 goldenDiyo
-                    .offset(placedOffset("goldenDiyo", x: -107, y: -92))
+                    .offset(placedOffset("goldenDiyo", x: -130, y: -68))
                     .arrange("goldenDiyo", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
                     .scaleEffect(poppedID == "goldenDiyo" ? 1.3 : 1.0)
                     .onTapGesture {
@@ -10675,67 +11700,65 @@ struct MyGharView: View {
                     }
             }
             if ownedIDs.contains("starBadge") {
-                deco("starBadge", size: 34)
-                    .offset(placedOffset("starBadge", x: -64, y: -18))
+                deco("starBadge", size: 32)
+                    .offset(placedOffset("starBadge", x: -130, y: -6))
                     .arrange("starBadge", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("mukut") {
-                deco("mukut", size: 36)
-                    .offset(placedOffset("mukut", x: -72, y: 42))
+                deco("mukut", size: 32)
+                    .offset(placedOffset("mukut", x: -130, y: 56))
                     .arrange("mukut", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
-            // Quiz stickers: a row along the wall under the rangoli
-            // as the kid earns them.
+            // Quiz stickers: a clean row along the wall below the wooden sign.
             if ownedIDs.contains("quiz50") {
-                deco("quiz50", size: 24)
-                    .offset(placedOffset("quiz50", x: -138, y: -128))
+                deco("quiz50", size: 22)
+                    .offset(placedOffset("quiz50", x: -36, y: 8))
                     .arrange("quiz50", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("quiz100") {
-                deco("quiz100", size: 24)
-                    .offset(placedOffset("quiz100", x: -114, y: -128))
+                deco("quiz100", size: 22)
+                    .offset(placedOffset("quiz100", x: -12, y: 8))
                     .arrange("quiz100", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("quiz250") {
-                deco("quiz250", size: 24)
-                    .offset(placedOffset("quiz250", x: -90, y: -128))
+                deco("quiz250", size: 22)
+                    .offset(placedOffset("quiz250", x: 12, y: 8))
                     .arrange("quiz250", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("quiz500") {
-                deco("quiz500", size: 24)
-                    .offset(placedOffset("quiz500", x: -66, y: -128))
+                deco("quiz500", size: 22)
+                    .offset(placedOffset("quiz500", x: 36, y: 8))
                     .arrange("quiz500", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
-            // Web-only wall items, ported in Phase 3 (unified catalog).
-            // Emoji rendering; spots converted from the web room's fractions.
+            // Cabinet right slots, windowsill, and upper wall accents.
             if ownedIDs.contains("ghadi") {
-                deco("ghadi", size: 34)
-                    .offset(placedOffset("ghadi", x: 0, y: -100))
+                deco("ghadi", size: 28)
+                    .offset(placedOffset("ghadi", x: -72, y: -68))
                     .arrange("ghadi", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("tasbir") {
-                deco("tasbir", size: 36)
-                    .offset(placedOffset("tasbir", x: -80, y: -70))
+                deco("tasbir", size: 30)
+                    .offset(placedOffset("tasbir", x: 44, y: -46))
                     .arrange("tasbir", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("phool") {
-                deco("phool", size: 36)
-                    .offset(placedOffset("phool", x: 70, y: -85))
+                deco("phool", size: 30)
+                    .offset(placedOffset("phool", x: 92, y: -24))
                     .arrange("phool", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("laltin") {
-                deco("laltin", size: 32)
-                    .offset(placedOffset("laltin", x: -30, y: -118))
+                deco("laltin", size: 28)
+                    .offset(placedOffset("laltin", x: -48, y: -136))
                     .arrange("laltin", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("mainbatti") {
-                deco("mainbatti", size: 32)
-                    .offset(placedOffset("mainbatti", x: -118, y: 20))
+                deco("mainbatti", size: 28)
+                    .offset(placedOffset("mainbatti", x: -102, y: -6))
                     .arrange("mainbatti", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
             if ownedIDs.contains("radio") {
-                deco("radio", size: 38)
-                    .offset(placedOffset("radio", x: 128, y: -10))
+                deco("radio", size: 32)
+                    .offset(placedOffset("radio", x: 128, y: -24))
                     .arrange("radio", enabled: arranging, dragDeltas: $dragDeltas, commit: commitDrag)
             }
         }
@@ -10777,16 +11800,16 @@ struct MyGharView: View {
             if ownedIDs.contains("diyo") {
                 Circle()
                     .fill(.orange.opacity(0.3))
-                    .frame(width: 64 * stageK, height: 64 * stageK)
-                    .blur(radius: 12)
+                    .frame(width: 48 * stageK, height: 48 * stageK)
+                    .blur(radius: 10)
                 Group {
                     if let img = myGharSprite("diyo") {
                         img.resizable().scaledToFit()
                     } else {
-                        Text("🪔").font(.system(size: 34))
+                        Text("🪔").font(.system(size: 28))
                     }
                 }
-                .frame(width: 50 * stageK, height: 50 * stageK)
+                .frame(width: 36 * stageK, height: 36 * stageK)
                 .scaleEffect(flameFlicker ? 1.06 : 0.97)
                 .onAppear {
                     withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
@@ -10798,10 +11821,10 @@ struct MyGharView: View {
                     if let img = myGharSprite("diyo") {
                         img.resizable().scaledToFit()
                     } else {
-                        Text("🪔").font(.system(size: 34))
+                        Text("🪔").font(.system(size: 28))
                     }
                 }
-                .frame(width: 50 * stageK, height: 50 * stageK)
+                .frame(width: 36 * stageK, height: 36 * stageK)
                 .grayscale(1)
                 .opacity(0.35)
             }
@@ -10814,16 +11837,16 @@ struct MyGharView: View {
         ZStack {
             Circle()
                 .fill(.yellow.opacity(0.35))
-                .frame(width: 56 * stageK, height: 56 * stageK)
-                .blur(radius: 10)
+                .frame(width: 46 * stageK, height: 46 * stageK)
+                .blur(radius: 9)
             Group {
                 if let img = myGharSprite("goldenDiyo") {
                     img.resizable().scaledToFit()
                 } else {
-                    Text("🪔").font(.system(size: 30))
+                    Text("🪔").font(.system(size: 28))
                 }
             }
-            .frame(width: 46 * stageK, height: 46 * stageK)
+            .frame(width: 36 * stageK, height: 36 * stageK)
             .scaleEffect(flameFlicker ? 1.06 : 0.97)
         }
     }
@@ -10833,7 +11856,7 @@ struct MyGharView: View {
     private var rangoli: some View {
         Group {
             if let img = myGharSprite("rangoli") {
-                img.resizable().scaledToFit().frame(width: 46 * stageK, height: 46 * stageK)
+                img.resizable().scaledToFit().frame(width: 38 * stageK, height: 38 * stageK)
             } else {
                 ZStack {
                     Circle().fill(.red).frame(width: 46, height: 46)
@@ -10853,26 +11876,16 @@ struct MyGharView: View {
         let owned = ownedIDs.contains("buddy")
         return ZStack {
             if owned {
-                // His own perch stand; Suga bobs on top of it.
+                // His own perch stand; live animated 3D Suga (or suga.riv) sits on top.
                 if let stand = myGharSprite("suga_stand") {
                     stand.resizable().scaledToFit()
                         .frame(width: 92 * stageK, height: 118 * stageK)
                 }
-                Group {
-                    if let img = myGharSprite("suga") {
-                        img.resizable().scaledToFit()
-                    } else {
-                        buddyDrawn
-                    }
-                }
-                .frame(width: 62 * stageK, height: 75 * stageK)
-                .offset(y: (-71 + (buddyBob ? -3 : 3)) * stageK)
-                .scaleEffect(poppedID == "buddy" ? 1.18 : 1.0)
-                .onAppear {
-                    withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
-                        buddyBob = true
-                    }
-                }
+                RiveSugaView(driver: roomSuga)
+                    .frame(width: 78 * stageK, height: 82 * stageK)
+                    .offset(y: -70 * stageK)
+                    .scaleEffect(poppedID == "buddy" ? 1.14 : 1.0)
+                    .allowsHitTesting(false)
                 // His name, painted on the front of the stand's base —
                 // same lettering as the dog's wooden sign.
                 Text(buddyDisplayName)
@@ -11205,9 +12218,6 @@ struct DeckView: View {
                 .padding(.vertical, 6)
             }
             .buttonStyle(.plain)
-            .sheet(isPresented: $showingGiftBox) {
-                GiftBoxView(deckID: deck.id)
-            }
         } else {
             HStack(spacing: 12) {
                 Text("🎁").font(.largeTitle)
@@ -11303,7 +12313,16 @@ struct DeckView: View {
             }
         }
         .navigationTitle(deck.title)
-        .onAppear { startTourIfNeeded() }
+        .sheet(isPresented: $showingGiftBox) {
+            GiftBoxView(deckID: deck.id)
+        }
+        .onAppear {
+            startTourIfNeeded()
+            // Fresh listening session, so a replay still gets its
+            // congratulations + audio when every word has been heard.
+            DeckProgress.beginSession(for: deck)
+            DeckProgress.evaluate(deck)
+        }
     }
 
     // MARK: Lesson tour
@@ -11376,12 +12395,15 @@ struct DeckView: View {
     ///   server address + path from the JSON
     ///   http://localhost:8000 + /audio/nepal-v1/food_momo_np.m4a
     private func play(word: Word) {
-        DeckProgress.markHeard(word.id)
-        DeckProgress.evaluate(deck)
-        guard let url = URL(string: GharAPI.baseURLString + word.audioUrl) else { return }
-        player?.pause()
-        player = AVPlayer(url: url)
-        player?.play()
+        if let url = URL(string: GharAPI.baseURLString + word.audioUrl) {
+            player?.pause()
+            let item = AVPlayerItem(url: url)
+            player = AVPlayer(playerItem: item)
+            player?.play()
+            DeckProgress.recordHeard(word.id, in: deck, after: item)
+        } else {
+            DeckProgress.recordHeard(word.id, in: deck)
+        }
     }
 }
 
@@ -11397,12 +12419,22 @@ struct WordRow: View {
     @State private var showingTrace = false
     @State private var showingSpeakCheck = false
     @AppStorage("ghar.traced.words") private var tracedData = Data()
+    @AppStorage("ghar.heard.words") private var heardData = Data()
 
     /// Green check if this word's tracing is done.
     private var isTraced: Bool {
         guard word.tracePoints != nil else { return false }
         let traced = (try? JSONDecoder().decode(Set<String>.self, from: tracedData)) ?? Set<String>()
         return traced.contains(word.id)
+    }
+
+    /// Green check if this word has been listened to — tapped to hear
+    /// it (DeckProgress.markHeard). The @AppStorage above makes the
+    /// row refresh the moment a word is heard, so the check appears
+    /// right after the tap.
+    private var isHeard: Bool {
+        let heard = (try? JSONDecoder().decode(Set<String>.self, from: heardData)) ?? Set<String>()
+        return heard.contains(word.id)
     }
 
     var body: some View {
@@ -11479,6 +12511,16 @@ struct WordRow: View {
                     .font(.title2)
             }
             .buttonStyle(.bordered)
+            .overlay(alignment: .topTrailing) {
+                // Green check once this word has been listened to.
+                if isHeard {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .background(.white)
+                        .clipShape(Circle())
+                        .offset(x: 8, y: -8)
+                }
+            }
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.orange, lineWidth: 3).padding(-5).opacity(tourTarget == .listen ? 1 : 0))
             .scaleEffect(tourTarget == .listen ? 1.12 : 1.0)
             // No recording yet → dimmed and disabled, instead of a
@@ -11659,18 +12701,23 @@ struct ColorsView: View {
             .padding()
         }
         .navigationTitle(deck.title)
+        .onAppear {
+            DeckProgress.beginSession(for: deck)
+            DeckProgress.evaluate(deck)
+        }
     }
 
     private func speak(_ word: Word) {
-        DeckProgress.markHeard(word.id)
-        DeckProgress.evaluate(deck)
         if word.hasAudio == true,
            let url = URL(string: GharAPI.baseURLString + word.audioUrl) {
             player?.pause()
-            player = AVPlayer(url: url)
+            let item = AVPlayerItem(url: url)
+            player = AVPlayer(playerItem: item)
             player?.play()
+            DeckProgress.recordHeard(word.id, in: deck, after: item)
         } else {
             NepaliSpeaker.say(nepali: word.devanagari, romanized: word.romanized)
+            DeckProgress.recordHeard(word.id, in: deck, fallbackDelay: 1.2)
         }
     }
 }
@@ -11732,15 +12779,24 @@ struct NumbersView: View {
             }
         }
         .navigationTitle(deck.title)
+        .onAppear {
+            // Fresh listening session, so a replay still gets its
+            // congratulations + audio when every word has been heard.
+            DeckProgress.beginSession(for: deck)
+            DeckProgress.evaluate(deck)
+        }
     }
 
     private func play(word: Word) {
-        DeckProgress.markHeard(word.id)
-        DeckProgress.evaluate(deck)
-        guard let url = URL(string: GharAPI.baseURLString + word.audioUrl) else { return }
-        player?.pause()
-        player = AVPlayer(url: url)
-        player?.play()
+        if let url = URL(string: GharAPI.baseURLString + word.audioUrl) {
+            player?.pause()
+            let item = AVPlayerItem(url: url)
+            player = AVPlayer(playerItem: item)
+            player?.play()
+            DeckProgress.recordHeard(word.id, in: deck, after: item)
+        } else {
+            DeckProgress.recordHeard(word.id, in: deck)
+        }
     }
 }
 
@@ -11945,6 +13001,14 @@ fileprivate enum DevanagariTransliterator {
                 }
             }
             if vowelMatched { continue }
+
+            // Preserve spaces between words in multi-word names.
+            if lower[i].isWhitespace {
+                if !result.isEmpty && result.last != " " { result += " " }
+                i = lower.index(after: i)
+                prevWasConsonant = false
+                continue
+            }
 
             // Unknown character — skip it.
             i = lower.index(after: i)
@@ -12294,8 +13358,8 @@ fileprivate struct WatchOverlayView: View {
         let s = min(size.width, size.height) / WritingMetrics.canvas
         let ox = (size.width - WritingMetrics.canvas * s) / 2
         let oy = (size.height - WritingMetrics.canvas * s) / 2
-        let toCanvas = CGAffineTransform(scaleX: s, y: s)
-            .translatedBy(x: ox, y: oy)
+        let toCanvas = CGAffineTransform(translationX: ox, y: oy)
+            .scaledBy(x: s, y: s)
         let tp = Path(guide.outline).applying(toCanvas)
         let tip = guide.sampler.point(at: CGFloat(t) * guide.sampler.total)
         let c = CGPoint(x: tip.x * s + ox, y: tip.y * s + oy)
@@ -12473,11 +13537,20 @@ struct LetterPracticeView: View {
                 // Watch 👀 via TimelineView: it ticks 60×/s on its own and
                 // hands us the elapsed time — no Timer, no state-thrashing,
                 // no missed redraws.
+                if !tryIt && !watching, let strokeOrder = DevanagariStrokes.strokes(for: word.devanagari) {
+                    DevanagariStrokeHintsOverlay(strokes: strokeOrder, size: size)
+                        .allowsHitTesting(false)
+                }
                 if watching, let g = guide {
                     TimelineView(.animation(minimumInterval: 1/60)) { timeline in
                         let t = min(timeline.date.timeIntervalSince(watchStart) / watchDuration, 1.0)
-                        WatchOverlayView(t: t, guide: g, size: size)
-                            .allowsHitTesting(false)
+                        if let strokeOrder = DevanagariStrokes.strokes(for: word.devanagari) {
+                            DevanagariStrokeWatchOverlay(t: t, strokes: strokeOrder, size: size)
+                                .allowsHitTesting(false)
+                        } else {
+                            WatchOverlayView(t: t, guide: g, size: size)
+                                .allowsHitTesting(false)
+                        }
                     }
                 }
             }
@@ -12561,10 +13634,10 @@ struct LetterPracticeView: View {
         // are the guide — but a faint shape underneath makes the
         // letter read clearly while tracing. Try-it stays blank.
         if !tryIt {
-            let toCanvas = CGAffineTransform(scaleX: s, y: s)
-                .translatedBy(x: ox, y: oy)
+            let toCanvas = CGAffineTransform(translationX: ox, y: oy)
+                .scaledBy(x: s, y: s)
             let templatePath = Path(g.outline).applying(toCanvas)
-            ctx.stroke(templatePath, with: .color(.black.opacity(0.13)), lineWidth: 3)
+            ctx.stroke(templatePath, with: .color(.primary.opacity(0.15)), lineWidth: 3)
         }
 
         // The kid's ink.
@@ -12952,13 +14025,22 @@ struct WritingPracticeView: View {
             && !giftBoxOpenedIDs.contains(deckID)
     }
 
-    /// Section header with a 🎁 button when the section is done but its
-    /// mystery box hasn't been claimed yet.
+    /// First writing section that is completely finished and still has an
+    /// unclaimed mystery box, if any.
+    private var readyWritingBox: (deckID: String, title: String)? {
+        if sectionBoxReady(vowels, deckID: "writing-vowels") { return ("writing-vowels", "Vowels") }
+        if sectionBoxReady(consonants, deckID: "writing-consonants") { return ("writing-consonants", "Consonants") }
+        if sectionBoxReady(digits, deckID: "writing-digits") { return ("writing-digits", "Digits") }
+        return nil
+    }
+
+    /// Section header with a tappable "🎁 Open!" pill when the section is done
+    /// and its mystery box hasn't been claimed yet.
     private func writingSectionHeader(title: String, letters: [Word], deckID: String) -> some View {
         HStack {
             Text(title)
             Spacer()
-            let got = letters.filter({ traced.contains($0.id) }).count
+            let got = letters.filter({ traced.contains($0.id) || done.contains($0.id) }).count
             Text("\(got)/\(letters.count)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -12967,10 +14049,19 @@ struct WritingPracticeView: View {
                     giftBoxDeckID = deckID
                     showingGiftBox = true
                 }) {
-                    Text("🎁")
-                        .font(.title3)
+                    Text("🎁 Open!")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.orange)
+                        .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
+            } else if !letters.isEmpty && got >= letters.count && giftBoxOpenedIDs.contains(deckID) {
+                Text("🎁 ✓")
+                    .font(.caption)
+                    .foregroundStyle(.green)
             }
         }
     }
@@ -13004,21 +14095,43 @@ struct WritingPracticeView: View {
     var body: some View {
         List {
             Section {
-                HStack(spacing: 12) {
-                    Text("🎁").font(.largeTitle)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Mystery box!").font(.headline)
-                        let allLetters = vowels + consonants + digits
-                        let doneCount = allLetters.filter({ traced.contains($0.id) || done.contains($0.id) }).count
-                        Text("Finish a section below to earn a mystery gift box (\(doneCount)/\(allLetters.count) letters done)")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Text("\u{2605} = wrote it on their own (earns XP) \u{B7} \u{2713} = traced it")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                if let ready = readyWritingBox {
+                    Button {
+                        giftBoxDeckID = ready.deckID
+                        showingGiftBox = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Text("🎁").font(.largeTitle)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Mystery box ready!").font(.headline)
+                                Text("You finished \(ready.title) — tap to open your gift!")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.orange)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .foregroundStyle(.orange)
+                        }
+                        .padding(.vertical, 6)
                     }
+                    .buttonStyle(.plain)
+                } else {
+                    HStack(spacing: 12) {
+                        Text("🎁").font(.largeTitle)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Mystery box!").font(.headline)
+                            let allLetters = vowels + consonants + digits
+                            let doneCount = allLetters.filter({ traced.contains($0.id) || done.contains($0.id) }).count
+                            Text("Finish a section below to earn a mystery gift box (\(doneCount)/\(allLetters.count) letters done)")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            Text("\u{2605} = wrote it on their own (earns XP) \u{B7} \u{2713} = traced it")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 6)
                 }
-                .padding(.vertical, 6)
             }
             Section("My Name") {
                 Button {
@@ -13072,6 +14185,17 @@ struct WritingPracticeView: View {
         }
         .sheet(isPresented: $showingGiftBox) {
             GiftBoxView(deckID: giftBoxDeckID)
+        }
+        .onChange(of: selection?.id) { oldID, newID in
+            // Returning from letter practice: if the kid just finished a whole
+            // section (Vowels, Consonants, or Digits), pop the gift box!
+            if oldID != nil && newID == nil, readyWritingBox != nil, !showingGiftBox {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                    guard selection == nil, !showingGiftBox, let stillReady = readyWritingBox else { return }
+                    giftBoxDeckID = stillReady.deckID
+                    showingGiftBox = true
+                }
+            }
         }
         .fullScreenCover(item: $selection) { sel in
             NavigationStack {
@@ -13197,7 +14321,11 @@ struct NameSetupView: View {
                 Section("Name in English") {
                     TextField("e.g. Aarav", text: $englishName)
                         .textInputAutocapitalization(.words)
-                        .onChange(of: englishName) {
+                        .onChange(of: englishName) { oldVal, newVal in
+                            // Don't clobber a manually edited saved Devanagari name on initial preload.
+                            if oldVal.isEmpty && newVal == savedEnglish && !savedName.isEmpty && didEditDevanagari {
+                                return
+                            }
                             didEditDevanagari = false
                             scheduleSpeak()
                         }
@@ -13251,9 +14379,9 @@ struct NameSetupView: View {
             .onAppear {
                 // If editing an existing name, preload it.
                 if !savedName.isEmpty {
+                    didEditDevanagari = true
                     devanagariName = savedName
                     englishName = savedEnglish
-                    didEditDevanagari = true
                 }
             }
             .onDisappear { speakWorkItem?.cancel() }

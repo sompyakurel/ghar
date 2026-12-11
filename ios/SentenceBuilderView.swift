@@ -28,6 +28,7 @@ struct SentenceBuilderView: View {
     // tiles stay tappable for 1.6s until nextSentence() runs, and
     // unplace/re-place used to re-pay the +5. Mirrors the website.
     @State private var solved = false
+    @State private var resettingWrong = false
     // Actual XP paid (missed sentences pay 2, not 5) — the summary
     // screens show these, not correctCount * 5.
     @State private var roundEarnedXP = 0
@@ -62,95 +63,115 @@ struct SentenceBuilderView: View {
     // MARK: - Build phase
 
     private var buildView: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("🧱 Round \(roundIndex + 1)")
-                    .font(.headline)
-                Spacer()
-                Text("\(sentenceIndex + 1) / \(round.count)")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .padding()
+        ScrollView {
+            VStack(spacing: 16) {
+                HStack {
+                    Text("🧱 Round \(roundIndex + 1)")
+                        .font(.headline)
+                    Spacer()
+                    Text("\(sentenceIndex + 1) / \(round.count)")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal)
+                .padding(.top, 12)
 
-            ProgressView(value: Double(sentenceIndex), total: Double(round.count))
+                ProgressView(value: Double(sentenceIndex), total: Double(round.count))
+                    .padding(.horizontal)
+
+                // Prompt: what to say
+                VStack(spacing: 6) {
+                    Text(sentence.emoji)
+                        .font(.system(size: 56))
+                    Text(sentence.english)
+                        .font(.title3).bold()
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
+                    Text("Tap the words in order")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    // Visible stakes (Som's ask 2026-10-19): the kid SEES the
+                    // value drop the moment a miss lands — +5 clean, +2 after.
+                    Text(attempts == 0 ? "⭐ +5 XP" : "😅 +2 XP now")
+                        .font(.subheadline)
+                        .foregroundStyle(attempts == 0 ? .green : .orange)
+                }
+
+                // Answer row: placed tiles
+                HStack(spacing: 8) {
+                    ForEach(placedIDs, id: \.self) { id in
+                        if let word = byID[id] {
+                            Button { unplace(id) } label: {
+                                Text(word.devanagari)
+                                    .font(.title2).bold()
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.7)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 9)
+                                    .background(Color.green.opacity(0.15))
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                                    .overlay(RoundedRectangle(cornerRadius: 12)
+                                        .stroke(.green.opacity(0.5), lineWidth: 1.5))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    if placedIDs.isEmpty {
+                        Text("___ ___ ___।")
+                            .font(.title2)
+                            .foregroundStyle(.tertiary)
+                    } else if placedIDs.count == sentence.wordIDs.count {
+                        Text("।").font(.title2).bold()
+                    }
+                }
+                .frame(minHeight: 56)
+                .padding(.horizontal)
+                .modifier(ShakeEffect(shakes: shakeToken))
+
+                // Tile pool
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 100))], spacing: 12) {
+                    ForEach(poolIDs, id: \.self) { id in
+                        if let word = byID[id] {
+                            Button { place(id) } label: {
+                                VStack(spacing: 2) {
+                                    Text(word.devanagari)
+                                        .font(.title3).bold()
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.75)
+                                    Text(word.romanized)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(Color(.systemBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 14))
+                                .shadow(color: .black.opacity(0.06), radius: 3, x: 0, y: 2)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
                 .padding(.horizontal)
 
-            Spacer().frame(height: 20)
-
-            // Prompt: what to say
-            VStack(spacing: 8) {
-                Text(sentence.emoji)
-                    .font(.system(size: 64))
-                Text(sentence.english)
-                    .font(.title3).bold()
-                Text("Tap the words in order")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                // Visible stakes (Som's ask 2026-10-19): the kid SEES the
-                // value drop the moment a miss lands — +5 clean, +2 after.
-                Text(attempts == 0 ? "⭐ +5 XP" : "😅 +2 XP now")
-                    .font(.subheadline)
-                    .foregroundStyle(attempts == 0 ? .green : .orange)
-            }
-
-            Spacer().frame(height: 24)
-
-            // Answer row: placed tiles
-            HStack(spacing: 8) {
-                ForEach(placedIDs, id: \.self) { id in
-                    if let word = byID[id] {
-                        Button { unplace(id) } label: {
-                            Text(word.devanagari)
-                                .font(.title2).bold()
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .background(Color.green.opacity(0.15))
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
-                                .overlay(RoundedRectangle(cornerRadius: 12)
-                                    .stroke(.green.opacity(0.5), lineWidth: 1.5))
-                        }
-                        .buttonStyle(.plain)
+                if !solved {
+                    Button {
+                        queuePlayer?.pause()
+                        nextSentence()
+                    } label: {
+                        Text("Skip →")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
                     }
-                }
-                if placedIDs.isEmpty {
-                    Text("___ ___ ___।")
-                        .font(.title2)
-                        .foregroundStyle(.tertiary)
-                } else if placedIDs.count == sentence.wordIDs.count {
-                    Text("।").font(.title2).bold()
+                    .buttonStyle(.bordered)
+                    .tint(.secondary)
+                    .disabled(resettingWrong)
+                    .padding(.top, 4)
+                    .padding(.bottom, 20)
                 }
             }
-            .frame(minHeight: 60)
-            .modifier(ShakeEffect(shakes: shakeToken))
-
-            Spacer().frame(height: 20)
-
-            // Tile pool
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100))], spacing: 12) {
-                ForEach(poolIDs, id: \.self) { id in
-                    if let word = byID[id] {
-                        Button { place(id) } label: {
-                            VStack(spacing: 2) {
-                                Text(word.devanagari)
-                                    .font(.title3).bold()
-                                Text(word.romanized)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(Color(.systemBackground))
-                            .clipShape(RoundedRectangle(cornerRadius: 14))
-                            .shadow(color: .black.opacity(0.06), radius: 3, x: 0, y: 2)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            .padding(.horizontal)
-
-            Spacer()
+            .frame(maxWidth: .infinity)
         }
     }
 
@@ -225,11 +246,12 @@ struct SentenceBuilderView: View {
         placedIDs = []
         attempts = 0
         solved = false
+        resettingWrong = false
         poolIDs = sentence.wordIDs.shuffled()
     }
 
     private func place(_ id: String) {
-        guard !solved else { return }
+        guard !solved, !resettingWrong else { return }
         placedIDs.append(id)
         poolIDs.removeAll { $0 == id }
         if placedIDs.count == sentence.wordIDs.count {
@@ -238,7 +260,7 @@ struct SentenceBuilderView: View {
     }
 
     private func unplace(_ id: String) {
-        guard !solved else { return }
+        guard !solved, !resettingWrong else { return }
         placedIDs.removeAll { $0 == id }
         poolIDs.append(id)
     }
@@ -263,12 +285,20 @@ struct SentenceBuilderView: View {
             attempts += 1
             QuizStats.recordWrong()
             WrongAnswerFeedback.play()
-            shakeToken += 1
+            resettingWrong = true
+            withAnimation(.default) { shakeToken += 1 }
             // Return tiles to the pool after the shake.
-            let wrong = placedIDs
+            let expectedIndex = sentenceIndex
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                guard sentenceIndex == expectedIndex, !solved else {
+                    resettingWrong = false
+                    return
+                }
+                let wrong = placedIDs
                 placedIDs = []
-                poolIDs = (poolIDs + wrong).shuffled()
+                let existing = Set(poolIDs)
+                poolIDs = (poolIDs + wrong.filter { !existing.contains($0) }).shuffled()
+                resettingWrong = false
             }
         }
     }
@@ -397,14 +427,11 @@ private enum CorrectDing {
 
 /// Shake animation for wrong answers.
 struct ShakeEffect: GeometryEffect {
-    var shakes: Int
-    var animatableData: Int {
-        get { shakes }
-        set { shakes = newValue }
-    }
+    var animatableData: Double
+    init(shakes: Int) { self.animatableData = Double(shakes) }
     func effectValue(size: CGSize) -> ProjectionTransform {
         ProjectionTransform(CGAffineTransform(
-            translationX: shakes == 0 ? 0 : sin(Double(shakes) * .pi * 3) * 8,
+            translationX: sin(animatableData * .pi * 3) * 8,
             y: 0))
     }
 }

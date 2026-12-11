@@ -154,74 +154,92 @@ struct SentencesView: View {
     // MARK: - Build-a-Sentence tab
 
     private var gameTab: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("📝 Build a Sentence")
-                    .font(.headline)
-                Spacer()
-                Text("⭐ \(totalXP) XP · \(index + 1) / \(questions.count)")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .padding()
-            Text(current.pattern.hintEn)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            ProgressView(value: Double(index), total: Double(questions.count))
-                .padding(.horizontal)
-
-            Spacer()
-
-            sentencePicture(current.pictureWord)
-                .frame(width: 200, height: 200)
-                .clipShape(RoundedRectangle(cornerRadius: 24))
-                .shadow(radius: 6)
-
-            Spacer().frame(height: 28)
-
-            HStack(spacing: 6) {
-                Text(current.pattern.prefix)
-                if let picked {
-                    Text(picked.devanagari)
-                        .bold()
-                        .foregroundStyle(.green)
-                        .transition(.scale)
-                } else {
-                    Text("___")
+        ScrollView {
+            VStack(spacing: 14) {
+                HStack {
+                    Text("📝 Build a Sentence")
+                        .font(.headline)
+                    Spacer()
+                    Text("⭐ \(totalXP) XP · \(index + 1) / \(questions.count)")
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
-                Text(current.pattern.suffix)
-            }
-            .font(.system(size: 40))
+                .padding(.horizontal)
+                .padding(.top, 10)
 
-            if picked == nil {
-                Text("Tap the missing word")
+                Text(current.pattern.hintEn)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+
+                ProgressView(value: Double(index), total: Double(questions.count))
+                    .padding(.horizontal)
+
+                sentencePicture(current.pictureWord)
+                    .frame(width: 152, height: 152)
+                    .clipShape(RoundedRectangle(cornerRadius: 22))
+                    .shadow(radius: 5)
                     .padding(.top, 4)
-            }
-            Text(wrongPicks.isEmpty ? "⭐ +5 XP" : "😅 +2 XP now")
-                .font(.headline)
-                .foregroundStyle(wrongPicks.isEmpty ? .green : .orange)
-                .padding(.top, 2)
 
-            Spacer().frame(height: 24)
-
-            VStack(spacing: 12) {
-                ForEach(options, id: \.id) { word in
-                    choiceButton(word)
+                HStack(spacing: 6) {
+                    Text(current.pattern.prefix)
+                    if let picked {
+                        Text(picked.devanagari)
+                            .bold()
+                            .foregroundStyle(.green)
+                            .transition(.scale)
+                    } else {
+                        Text("___")
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(current.pattern.suffix)
                 }
-            }
-            .padding(.horizontal)
+                .font(.system(size: 34, weight: .medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.55)
+                .padding(.horizontal)
 
-            Spacer()
+                VStack(spacing: 2) {
+                    if picked == nil {
+                        Text("Tap the missing word")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(wrongPicks.isEmpty ? "⭐ +5 XP" : "😅 +2 XP now")
+                        .font(.headline)
+                        .foregroundStyle(wrongPicks.isEmpty ? .green : .orange)
+                }
 
-            if picked != nil {
-                Button("Next →") { nextQuestion() }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .padding(.bottom)
+                VStack(spacing: 10) {
+                    ForEach(options, id: \.id) { word in
+                        choiceButton(word)
+                    }
+                }
+                .padding(.horizontal)
+
+                HStack(spacing: 12) {
+                    if picked != nil {
+                        Button("Next →") { nextQuestion() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                    } else {
+                        Button {
+                            skipQuestion()
+                        } label: {
+                            Text("Skip →")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.secondary)
+                    }
+                }
+                .padding(.top, 4)
+                .padding(.bottom, 20)
             }
+            .frame(maxWidth: .infinity)
         }
     }
 
@@ -256,7 +274,8 @@ struct SentencesView: View {
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity)
-            .padding()
+            .padding(.vertical, 12)
+            .padding(.horizontal, 14)
             .background(Color(.systemBackground))
             .clipShape(RoundedRectangle(cornerRadius: 16))
             .overlay(
@@ -328,24 +347,29 @@ struct SentencesView: View {
     }
 
     private func pick(_ word: Word) {
+        guard picked == nil else { return }
         if word.id == current.pictureWord.id {
+            let wasClean = wrongPicks.isEmpty
             picked = word
             correctCount += 1
-            let earned = wrongPicks.isEmpty ? 5 : 2
+            let earned = wasClean ? 5 : 2
             totalXP += earned
             earnedXP += earned
             QuizStats.recordCorrect()
+            if wasClean { QuizMissed.noteMastered(current.pictureWord.id) }
             CorrectDing.play()
             playWordClip(current.pictureWord)
         } else {
+            if wrongPicks.isEmpty { QuizMissed.noteMiss(current.pictureWord.id) }
             wrongPicks.insert(word.id)
             QuizStats.recordWrong()
-            // The Map Quiz buzz + error vibration on a wrong pick
-            // (2026-12-03, Som) — alongside the "भएन" voice clip, so
-            // a wrong answer is felt as well as heard.
-            QuizBuzz.play()
-            playWrongFeedback()
+            WrongAnswerFeedback.play()
         }
+    }
+
+    private func skipQuestion() {
+        player?.pause()
+        nextQuestion()
     }
 
     private func nextQuestion() {

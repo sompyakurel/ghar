@@ -137,7 +137,6 @@ final class ChessMusic: ObservableObject {
 
     private func playSFX(_ notes: [(freq: Double, at: Double, dur: Double, type: Wave, amp: Double)], length: Double) {
         guard sfxOn else { return }
-        genToken += 1
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             var samples = [Float](repeating: 0, count: Int(self.sr * length) + Int(self.sr * 0.05))

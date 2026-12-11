@@ -76,6 +76,7 @@ struct MemoryMatchSoloView: View {
     @State private var finished = false
     @State private var xpPaid = 0
     @State private var isNewBest = false
+    @State private var dealGen = 0
 
     private var elapsed: TimeInterval {
         guard let startedAt else { return 0 }
@@ -235,7 +236,12 @@ struct MemoryMatchSoloView: View {
                         Button("New game") { deal() }
                     }
                     ToolbarItem(placement: .primaryAction) {
-                        Button("Change difficulty") { cards = [] }
+                        Button("Change difficulty") {
+                            dealGen += 1
+                            cards = []
+                            flipped = []
+                            lock = false
+                        }
                     }
                 }
             }
@@ -243,6 +249,7 @@ struct MemoryMatchSoloView: View {
     }
 
     private func deal() {
+        dealGen += 1
         // One-time migration: the old single best was always the
         // 8-pair (Medium) best — carry it into the Medium store so
         // the kid's record is never lost.
@@ -299,7 +306,12 @@ struct MemoryMatchSoloView: View {
             QuizBuzz.play()
             lock = true
             let pair = flipped
+            let gen = dealGen
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                guard gen == dealGen,
+                      pair.count == 2,
+                      cards.indices.contains(pair[0]),
+                      cards.indices.contains(pair[1]) else { return }
                 cards[pair[0]].flipped = false
                 cards[pair[1]].flipped = false
                 flipped = []

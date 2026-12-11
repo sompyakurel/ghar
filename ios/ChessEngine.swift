@@ -456,8 +456,8 @@ struct ChessPosition {
     func applying(_ move: ChessMove) -> ChessPosition {
         var next = self
         guard let piece = next.piece(at: move.from) else { return next }
-        let isCapture = next.piece(at: move.to) != nil || move.to == next.enPassant
         let isPawn = piece.kind == .pawn
+        let isCapture = next.piece(at: move.to) != nil || (isPawn && move.to == next.enPassant)
         // En passant capture: the victim sits beside us on our rank.
         if isPawn, move.to == next.enPassant, next.piece(at: move.to) == nil {
             let victim = ChessSquare(file: move.to.file, rank: move.from.rank)

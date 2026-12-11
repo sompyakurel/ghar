@@ -105,6 +105,8 @@ struct SongsPack: Codable {
         let song: Song
         @State private var player: AVPlayer?
         @State private var isPlaying = false
+        @State private var finished = false
+        @State private var slowMode = false
         
         var body: some View {
             ScrollView {
@@ -118,15 +120,29 @@ struct SongsPack: Codable {
                     }
                     
                     if song.hasAudio, let file = song.audio {
-                        Button {
-                            togglePlay(file: file)
-                        } label: {
-                            Label(isPlaying ? "Pause" : "Play",
-                                  systemImage: isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                            .font(.title2)
+                        HStack(spacing: 12) {
+                            Button {
+                                togglePlay(file: file)
+                            } label: {
+                                Label(isPlaying ? "Pause" : "Play",
+                                      systemImage: isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                .font(.title2)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+
+                            Button {
+                                slowMode.toggle()
+                                if isPlaying {
+                                    player?.rate = slowMode ? 0.75 : 1.0
+                                }
+                            } label: {
+                                Text(slowMode ? "🐢 0.75×" : "1×")
+                                    .font(.headline.monospacedDigit())
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.large)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
                     } else {
                         Text("Audio coming soon — Som is picking the songs!")
                             .font(.subheadline)
@@ -159,6 +175,12 @@ struct SongsPack: Codable {
             }
             .navigationTitle(song.titleEn)
             .navigationBarTitleDisplayMode(.inline)
+            .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { note in
+                if let item = note.object as? AVPlayerItem, item == player?.currentItem {
+                    isPlaying = false
+                    finished = true
+                }
+            }
             .onDisappear {
                 player?.pause()
                 isPlaying = false
@@ -171,12 +193,23 @@ struct SongsPack: Codable {
                 isPlaying = false
                 return
             }
+            if let existing = player {
+                if finished {
+                    existing.seek(to: .zero)
+                    finished = false
+                }
+                existing.play()
+                existing.rate = slowMode ? 0.75 : 1.0
+                isPlaying = true
+                return
+            }
             // Missing file = stay silent. No crash, no TTS fallback weirdness.
             guard let url = URL(string: GharAPI.baseURLString + "/audio/songs-v1/" + file) else { return }
             if url.isFileURL, !FileManager.default.fileExists(atPath: url.path) { return }
-            player?.pause()
             player = AVPlayer(url: url)
+            finished = false
             player?.play()
+            player?.rate = slowMode ? 0.75 : 1.0
             isPlaying = true
         }
     }
@@ -271,6 +304,8 @@ struct SongsPack: Codable {
         let rhyme: Song
         @State private var player: AVPlayer?
         @State private var isPlaying = false
+        @State private var finished = false
+        @State private var slowMode = false
         
         var body: some View {
             ScrollView {
@@ -299,15 +334,29 @@ struct SongsPack: Codable {
                     }
                     
                     if rhyme.hasAudio, let file = rhyme.audio {
-                        Button {
-                            togglePlay(file: file)
-                        } label: {
-                            Label(isPlaying ? "Pause" : "Play",
-                                  systemImage: isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                            .font(.title2)
+                        HStack(spacing: 12) {
+                            Button {
+                                togglePlay(file: file)
+                            } label: {
+                                Label(isPlaying ? "Pause" : "Play",
+                                      systemImage: isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                .font(.title2)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+
+                            Button {
+                                slowMode.toggle()
+                                if isPlaying {
+                                    player?.rate = slowMode ? 0.75 : 1.0
+                                }
+                            } label: {
+                                Text(slowMode ? "🐢 0.75×" : "1×")
+                                    .font(.headline.monospacedDigit())
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.large)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
                     } else {
                         Text("Audio coming soon")
                             .font(.subheadline)
@@ -340,6 +389,12 @@ struct SongsPack: Codable {
             }
             .navigationTitle(rhyme.titleEn)
             .navigationBarTitleDisplayMode(.inline)
+            .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { note in
+                if let item = note.object as? AVPlayerItem, item == player?.currentItem {
+                    isPlaying = false
+                    finished = true
+                }
+            }
             .onDisappear {
                 player?.pause()
                 isPlaying = false
@@ -352,11 +407,22 @@ struct SongsPack: Codable {
                 isPlaying = false
                 return
             }
+            if let existing = player {
+                if finished {
+                    existing.seek(to: .zero)
+                    finished = false
+                }
+                existing.play()
+                existing.rate = slowMode ? 0.75 : 1.0
+                isPlaying = true
+                return
+            }
             guard let url = URL(string: GharAPI.baseURLString + "/audio/rhymes-v1/" + file) else { return }
             if url.isFileURL, !FileManager.default.fileExists(atPath: url.path) { return }
-            player?.pause()
             player = AVPlayer(url: url)
+            finished = false
             player?.play()
+            player?.rate = slowMode ? 0.75 : 1.0
             isPlaying = true
         }
     }

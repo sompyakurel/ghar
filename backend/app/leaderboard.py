@@ -107,6 +107,33 @@ def _db() -> sqlite3.Connection:
                created_at REAL NOT NULL,
                PRIMARY KEY (blocker_parent_id, group_code, blocked_nickname))"""
     )
+    # Co-leaders / admins (added 2026-12-05, kick feature). The group
+    # creator can promote members to co-leader; co-leaders can kick
+    # regular members. Only the owner can promote/demote. The owner
+    # lives on groups.owner_parent_id, NOT here.
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS group_admins (
+               group_code TEXT NOT NULL,
+               parent_id TEXT NOT NULL,
+               created_at REAL NOT NULL,
+               PRIMARY KEY (group_code, parent_id))"""
+    )
+    # Kicked members (added 2026-12-05, kick feature). A kick deletes
+    # the member's scores and records them here so they can't rejoin:
+    # score posts are rejected when the caller's parent_id OR nickname
+    # matches a kick for that group. Both are stored because an iOS
+    # post can be anonymous (no parent_id) — the nickname still blocks
+    # a same-name rejoin, and the parent_id blocks a rename rejoin.
+    # kicked_nickname is stored uppercased; compare uppercased.
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS group_kicks (
+               group_code TEXT NOT NULL,
+               kicked_parent_id TEXT,
+               kicked_nickname TEXT NOT NULL,
+               kicked_by_parent_id TEXT NOT NULL,
+               created_at REAL NOT NULL,
+               PRIMARY KEY (group_code, kicked_nickname))"""
+    )
     # Migration: group display name (added 2026-10-19).
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(groups)").fetchall()]
     if "name" not in cols:
@@ -116,6 +143,16 @@ def _db() -> sqlite3.Connection:
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(groups)").fetchall()]
     if "owner_parent_id" not in cols:
         conn.execute("ALTER TABLE groups ADD COLUMN owner_parent_id TEXT")
+    # Migration: owner child (added 2026-12-06, crown fix). The specific
+    # learner who created the group. A parent can have several children
+    # in one group, so owner_parent_id alone can't say which one is the
+    # creator — resolving the crown from the first scores row with that
+    # parent_id put it on a sibling (baht) instead of the creator.
+    # NULL for groups created before this (Bhatmas etc.) — those fall
+    # back to the parent_id lookup.
+    cols = [r["name"] for r in conn.execute("PRAGMA table_info(groups)").fetchall()]
+    if "owner_child_id" not in cols:
+        conn.execute("ALTER TABLE groups ADD COLUMN owner_child_id TEXT")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS scores (
                group_code TEXT NOT NULL,
@@ -261,6 +298,105 @@ def _cleanup_stale_groups(conn: sqlite3.Connection, days: int = 365):
 
 class GroupIn(BaseModel):
     name: str = Field("", max_length=30)
+    # The learner creating the group (crown fix, 2026-12-06): the app
+    # sends the active child_id so the server records which child is
+    # the creator. Optional — the website and old app versions don't
+    # send it, and the crown then falls back to the parent_id lookup.
+    child_id: str = Field("", max_length=64)
+
+
+def _group_owner(conn: sqlite3.Connection, code: str):
+    """The group's owner parent_id, or None (group not found or ownerless)."""
+    row = conn.execute("SELECT owner_parent_id FROM groups WHERE code = ?", (code,)).fetchone()
+    return row["owner_parent_id"] if row else None
+
+
+def _owner_nickname(conn: sqlite3.Connection, code: str):
+    """The group leader's nickname (for the crown badge), or None.
+    Prefers the recorded creator child (owner_child_id, crown fix
+    2026-12-06): a parent can have several children in one group, so
+    resolving from the first scores row with the parent_id can land the
+    crown on a sibling who posted first. When a creator child is
+    recorded but its identity hasn't landed yet (the app saves it right
+    after creating the group), return None rather than falling back —
+    no crown beats a crown on the wrong child; it appears on the next
+    refresh once the identity is saved. Falls back to the first-row
+    lookup only for groups with no recorded creator child (created
+    before this, or via the website)."""
+    owner_id = _group_owner(conn, code)
+    if not owner_id:
+        return None
+    owner_child_id = None
+    try:
+        grow = conn.execute(
+            "SELECT owner_child_id FROM groups WHERE code = ?", (code,)
+        ).fetchone()
+        owner_child_id = grow["owner_child_id"] if grow else None
+    except Exception:
+        owner_child_id = None
+    if owner_child_id:
+        irow = conn.execute(
+            "SELECT nickname FROM leaderboard_identity WHERE child_id = ? AND group_code = ?",
+            (owner_child_id, code),
+        ).fetchone()
+        if irow:
+            return irow["nickname"]
+        # Creator child recorded but identity not saved yet — no crown
+        # (not a sibling's). It appears once the identity lands.
+        return None
+    orow = conn.execute(
+        "SELECT nickname FROM scores WHERE group_code = ? AND parent_id = ?",
+        (code, owner_id),
+    ).fetchone()
+    return orow["nickname"] if orow else None
+
+
+def _is_group_admin(conn: sqlite3.Connection, code: str, parent_id: str) -> bool:
+    """True when parent_id is a co-leader of this group."""
+    if not parent_id:
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM group_admins WHERE group_code = ? AND parent_id = ?",
+        (code, parent_id),
+    ).fetchone()
+    return row is not None
+
+
+def _is_group_leader(conn: sqlite3.Connection, code: str, parent_id: str) -> bool:
+    """True when parent_id is the group owner OR a co-leader. Only leaders
+    may kick; only the owner may promote/demote (see the endpoints)."""
+    if not parent_id:
+        return False
+    if _group_owner(conn, code) == parent_id:
+        return True
+    return _is_group_admin(conn, code, parent_id)
+
+
+def _member_parent_id(conn: sqlite3.Connection, code: str, nickname: str):
+    """The parent_id behind a member's scores row, or None when the row
+    is anonymous / missing. Nicknames match case-insensitively."""
+    row = conn.execute(
+        "SELECT parent_id FROM scores WHERE group_code = ? AND nickname = ? COLLATE NOCASE",
+        (code, nickname.strip()),
+    ).fetchone()
+    return row["parent_id"] if row else None
+
+
+def _is_kicked(conn: sqlite3.Connection, code: str, parent_id, nickname: str) -> bool:
+    """True when this parent_id OR nickname is kicked from the group.
+    Nickname compares uppercased (kicks store it that way)."""
+    if parent_id:
+        row = conn.execute(
+            "SELECT 1 FROM group_kicks WHERE group_code = ? AND kicked_parent_id = ?",
+            (code, parent_id),
+        ).fetchone()
+        if row:
+            return True
+    row = conn.execute(
+        "SELECT 1 FROM group_kicks WHERE group_code = ? AND kicked_nickname = ?",
+        (code, nickname.strip().upper()),
+    ).fetchone()
+    return row is not None
 
 
 @router.post("/group")
@@ -296,9 +432,22 @@ def create_group(g: GroupIn, request: Request):
         conn.commit()
         code = _new_code(conn, g.name)
         display = g.name.strip()[:30] if g.name.strip() else None
+        # Record which learner created the group (crown fix, 2026-12-06):
+        # the owner is a parent, but a parent can have several children
+        # in one group, and the crown must sit on the creator, not on
+        # whichever sibling posted a score first. Only store it when the
+        # child actually belongs to the creating parent; a bad id just
+        # means no creator child is recorded (crown falls back).
+        owner_child_id = None
+        if parent and g.child_id:
+            try:
+                _child_of_parent(conn, parent["id"], g.child_id)
+                owner_child_id = g.child_id
+            except Exception:
+                owner_child_id = None
         conn.execute(
-            "INSERT INTO groups (code, created_at, name, owner_parent_id) VALUES (?, ?, ?, ?)",
-            (code, time.time(), display, parent["id"] if parent else None),
+            "INSERT INTO groups (code, created_at, name, owner_parent_id, owner_child_id) VALUES (?, ?, ?, ?, ?)",
+            (code, time.time(), display, parent["id"] if parent else None, owner_child_id),
         )
         conn.commit()
         _cleanup_stale_groups(conn)
@@ -329,6 +478,12 @@ def submit_score(s: ScoreIn, request: Request):
         group = conn.execute("SELECT 1 FROM groups WHERE code = ?", (group_code,)).fetchone()
         if not group:
             raise HTTPException(status_code=404, detail="Group code not found")
+        # Kicked members can't post (kick feature, 2026-12-05): a kick
+        # is recorded by parent_id and by nickname, so a signed-in
+        # rejoin under a new name and an anonymous same-name rejoin
+        # both bounce.
+        if _is_kicked(conn, group_code, parent_id, nickname):
+            raise HTTPException(status_code=403, detail="You've been removed from this group")
         # Nicknames are unique per group case-insensitively: "Rej" and
         # "rej" are the same player. Match an existing row ignoring case
         # and keep its spelling, so a case variant merges instead of
@@ -672,6 +827,199 @@ def delete_score(code: str, nickname: str, request: Request):
         conn.close()
 
 
+@router.delete("/{code}/member")
+def kick_member(code: str, nickname: str, request: Request):
+    """Kick a member out of the group. Only the group owner or a
+    co-leader may kick, and only the owner may kick a co-leader.
+    Nobody may kick the owner or themselves (use Leave for that).
+    The kick deletes the member's scores, strips their co-leader
+    status if any, and records them so they can't rejoin."""
+    code = code.strip().upper()
+    nickname = nickname.strip()
+    if not nickname:
+        raise HTTPException(status_code=400, detail="Nickname is required")
+    conn = _db()
+    try:
+        parent = _parent_from_session(conn, request)
+        caller_id = parent["id"]
+        if not conn.execute("SELECT 1 FROM groups WHERE code = ?", (code,)).fetchone():
+            raise HTTPException(status_code=404, detail="Group code not found")
+        owner_id = _group_owner(conn, code)
+        if not _is_group_leader(conn, code, caller_id):
+            raise HTTPException(status_code=403, detail="Only the group leader or a co-leader can remove members")
+        target_row = conn.execute(
+            "SELECT nickname, parent_id FROM scores WHERE group_code = ? AND nickname = ? COLLATE NOCASE",
+            (code, nickname),
+        ).fetchone()
+        if not target_row:
+            raise HTTPException(status_code=404, detail="That player isn't in this group")
+        target_nick = target_row["nickname"]
+        target_parent_id = target_row["parent_id"]
+        if target_parent_id and target_parent_id == owner_id:
+            raise HTTPException(status_code=403, detail="The group leader can't be removed")
+        if target_parent_id and target_parent_id == caller_id:
+            raise HTTPException(status_code=400, detail="You can't remove yourself — use Leave instead")
+        if caller_id != owner_id and _is_group_admin(conn, code, target_parent_id or ""):
+            raise HTTPException(status_code=403, detail="Only the group leader can remove a co-leader")
+        conn.execute(
+            "DELETE FROM scores WHERE group_code = ? AND nickname = ? COLLATE NOCASE",
+            (code, nickname),
+        )
+        if target_parent_id:
+            conn.execute(
+                "DELETE FROM group_admins WHERE group_code = ? AND parent_id = ?",
+                (code, target_parent_id),
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO group_kicks (group_code, kicked_parent_id, kicked_nickname, kicked_by_parent_id, created_at) VALUES (?, ?, ?, ?, ?)",
+            (code, target_parent_id, target_nick.upper(), caller_id, time.time()),
+        )
+        conn.commit()
+        return {"ok": True, "kicked": target_nick}
+    finally:
+        conn.close()
+
+
+class AdminIn(BaseModel):
+    nickname: str = Field(..., min_length=1, max_length=20)
+
+
+@router.post("/{code}/admins")
+def promote_admin(code: str, body: AdminIn, request: Request):
+    """Make a member a co-leader. Only the group owner may promote.
+    The member must already be on the board and must have a parent
+    account (an anonymous row can't be promoted — there's no account
+    to grant the role to)."""
+    code = code.strip().upper()
+    nickname = body.nickname.strip()
+    conn = _db()
+    try:
+        parent = _parent_from_session(conn, request)
+        caller_id = parent["id"]
+        if not conn.execute("SELECT 1 FROM groups WHERE code = ?", (code,)).fetchone():
+            raise HTTPException(status_code=404, detail="Group code not found")
+        owner_id = _group_owner(conn, code)
+        if caller_id != owner_id:
+            raise HTTPException(status_code=403, detail="Only the group leader can make co-leaders")
+        target_parent_id = _member_parent_id(conn, code, nickname)
+        if target_parent_id is None:
+            row = conn.execute(
+                "SELECT 1 FROM scores WHERE group_code = ? AND nickname = ? COLLATE NOCASE",
+                (code, nickname),
+            ).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="That player isn't in this group")
+            raise HTTPException(status_code=422, detail="That player needs a parent account to be a co-leader")
+        if target_parent_id == owner_id:
+            # The target is in the leader's own family: either the
+            # leader themself, or a sibling who shares the owner's
+            # parent account. Either way they're already covered by
+            # the leader's role, so there's nothing to promote — but
+            # say which one it is, so it doesn't read as a bug (a
+            # sibling with no crown would otherwise get told they
+            # "are the leader").
+            owner_nick = _owner_nickname(conn, code)
+            if owner_nick and nickname.strip().lower() == owner_nick.lower():
+                raise HTTPException(status_code=400, detail="The group leader is already the leader")
+            raise HTTPException(status_code=400, detail="That player is part of the group leader's family — they're already a leader")
+        conn.execute(
+            "INSERT OR IGNORE INTO group_admins (group_code, parent_id, created_at) VALUES (?, ?, ?)",
+            (code, target_parent_id, time.time()),
+        )
+        conn.commit()
+        return {"ok": True, "admin": nickname}
+    finally:
+        conn.close()
+
+
+@router.delete("/{code}/admins")
+def demote_admin(code: str, nickname: str, request: Request):
+    """Remove a co-leader. Only the group owner may demote. The player
+    stays in the group as a regular member — this only strips the role."""
+    code = code.strip().upper()
+    nickname = nickname.strip()
+    conn = _db()
+    try:
+        parent = _parent_from_session(conn, request)
+        caller_id = parent["id"]
+        if not conn.execute("SELECT 1 FROM groups WHERE code = ?", (code,)).fetchone():
+            raise HTTPException(status_code=404, detail="Group code not found")
+        owner_id = _group_owner(conn, code)
+        if caller_id != owner_id:
+            raise HTTPException(status_code=403, detail="Only the group leader can remove co-leaders")
+        target_parent_id = _member_parent_id(conn, code, nickname)
+        if target_parent_id is None:
+            raise HTTPException(status_code=404, detail="That player isn't in this group")
+        conn.execute(
+            "DELETE FROM group_admins WHERE group_code = ? AND parent_id = ?",
+            (code, target_parent_id),
+        )
+        conn.commit()
+        return {"ok": True}
+    finally:
+        conn.close()
+
+
+@router.post("/{code}/claim")
+def claim_ownership(code: str, request: Request):
+    """Claim ownership of an ownerless group. Only a member may claim,
+    and only while the group has no owner (first come, first served).
+    This is for groups created from the app before the owner was
+    recorded (2026-12-05) — new groups already have an owner. The
+    update is atomic (only when owner is still NULL) so two
+    simultaneous claims can't both win."""
+    code = code.strip().upper()
+    conn = _db()
+    try:
+        parent = _parent_from_session(conn, request)
+        caller_id = parent["id"]
+        group = conn.execute("SELECT owner_parent_id FROM groups WHERE code = ?", (code,)).fetchone()
+        if not group:
+            raise HTTPException(status_code=404, detail="Group code not found")
+        if group["owner_parent_id"]:
+            raise HTTPException(status_code=409, detail="This group already has a leader")
+        # Only a member may claim it: a scores row posted with this
+        # parent's token, or a child whose leaderboard identity points
+        # here (covers rows posted anonymously before sign-in).
+        member = conn.execute(
+            "SELECT 1 FROM scores WHERE group_code = ? AND parent_id = ?",
+            (code, caller_id),
+        ).fetchone()
+        if not member:
+            member = conn.execute(
+                "SELECT 1 FROM leaderboard_identity li JOIN children c ON c.id = li.child_id "
+                "WHERE li.group_code = ? AND c.parent_id = ?",
+                (code, caller_id),
+            ).fetchone()
+        if not member:
+            raise HTTPException(status_code=403, detail="Only a member of this group can claim it")
+        cur = conn.execute(
+            "UPDATE groups SET owner_parent_id = ? WHERE code = ? AND owner_parent_id IS NULL",
+            (caller_id, code),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=409, detail="This group already has a leader")
+        # Best-effort: record the claiming learner as the owner child
+        # (crown fix, 2026-12-06) when exactly one child of this parent
+        # has an identity in the group — the crown should sit on the
+        # claimer, not on a sibling who posted first. When several do,
+        # leave it NULL and the crown falls back to the parent lookup.
+        crow = conn.execute(
+            "SELECT li.child_id FROM leaderboard_identity li JOIN children c ON c.id = li.child_id "
+            "WHERE li.group_code = ? AND c.parent_id = ?",
+            (code, caller_id),
+        ).fetchall()
+        if len(crow) == 1:
+            conn.execute(
+                "UPDATE groups SET owner_child_id = ? WHERE code = ?",
+                (crow[0]["child_id"], code),
+            )
+        conn.commit()
+        return {"ok": True}
+    finally:
+        conn.close()
+
+
 class BlockIn(BaseModel):
     nickname: str = Field(..., min_length=1, max_length=20)
 
@@ -757,9 +1105,42 @@ def get_rankings(code: str, request: Request):
         for rr in rec_rows:
             received.setdefault(rr["to_nickname"], {})[rr["sticker"]] = rr["n"]
         league_map = _league_sync(conn, code)
+        # Roles (kick feature, 2026-12-05): who the leader and the
+        # co-leaders are (by nickname, for badges), plus whether the
+        # caller is the owner / a co-leader / kicked. Nicknames resolve
+        # from the member's scores row; a leader who never posted has
+        # no nickname yet and shows no badge.
+        owner_id = _group_owner(conn, code)
+        owner_nick = _owner_nickname(conn, code)
+        admin_nicks = []
+        for arow in conn.execute(
+            "SELECT parent_id FROM group_admins WHERE group_code = ?", (code,)
+        ).fetchall():
+            nrow = conn.execute(
+                "SELECT nickname FROM scores WHERE group_code = ? AND parent_id = ?",
+                (code, arow["parent_id"]),
+            ).fetchone()
+            if nrow:
+                admin_nicks.append(nrow["nickname"])
+        caller_id = parent["id"] if parent is not None else None
+        is_owner = bool(caller_id and owner_id and caller_id == owner_id)
+        is_admin = bool(caller_id and _is_group_admin(conn, code, caller_id))
+        kicked = False
+        if caller_id:
+            krow = conn.execute(
+                "SELECT 1 FROM group_kicks WHERE group_code = ? AND kicked_parent_id = ?",
+                (code, caller_id),
+            ).fetchone()
+            kicked = krow is not None
         return {
             "code": code,
             "name": group["name"],
+            "owner_nickname": owner_nick,
+            "has_owner": owner_id is not None,
+            "admin_nicknames": admin_nicks,
+            "is_owner": is_owner,
+            "is_admin": is_admin,
+            "kicked": kicked,
             "players": [
                 {
                     "nickname": r["nickname"],

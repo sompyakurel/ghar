@@ -294,6 +294,7 @@ struct BaghChalView: View {
     // Adaptive music: synthesized in-app (no audio files), intensity
     // follows the danger — see BaghChalMusic below.
     @StateObject private var music = BaghChalMusic()
+    @StateObject private var sharePlay = BaghChalSharePlayManager()
     @State private var musicMuted = false
     // Mode + fairness: pass-and-play 2-player. Hints: 3 free per
     // game, then 5 XP each — help is there, but thinking is cheaper.
@@ -424,21 +425,95 @@ struct BaghChalView: View {
         return twoPlayer ? "🐯 Tigers to move" : "🐯 Tigers' move"
     }
 
-    private var statusBar: some View {
-        HStack {
-            Text(statusText)
-            Spacer()
-            Text("Caught: \(engine.captured)/5")
-                .foregroundStyle(engine.captured >= 3 ? .red : .secondary)
+    private static func devanagariDigits(_ n: Int) -> String {
+        let map: [Character: Character] = [
+            "0": "०", "1": "१", "2": "२", "3": "३", "4": "४",
+            "5": "५", "6": "६", "7": "७", "8": "८", "9": "९",
+        ]
+        return String(String(n).map { map[$0] ?? $0 })
+    }
+
+    private var nepaliTurnCaption: String {
+        if engine.goatTurn {
+            return "बाख्राको पालो · Bakhra ko palo"
         }
-        .font(.headline)
+        return "बाघको पालो · Bagh ko palo"
+    }
+
+    private var statusBar: some View {
+        VStack(spacing: 2) {
+            HStack {
+                Text(statusText)
+                Spacer()
+                Text("Caught: \(engine.captured)/5 (\(Self.devanagariDigits(engine.captured))/५)")
+                    .foregroundStyle(engine.captured >= 3 ? .red : .secondary)
+            }
+            .font(.headline)
+            HStack {
+                Text("🇳🇵 \(nepaliTurnCaption)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if engine.goatsInHand > 0 {
+                    Text("बाख्रा: \(Self.devanagariDigits(engine.goatsInHand))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                }
+            }
+            if let spMsg = sharePlay.infoMessage {
+                Text(spMsg)
+                    .font(.caption2)
+                    .foregroundStyle(sharePlay.isConnected ? .green : .secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+            }
+        }
         .padding(.horizontal)
         .padding(.vertical, 8)
+        .onAppear {
+            sharePlay.onRemoteMessage = { msg in
+                twoPlayer = true
+                if msg.kind == "reset" {
+                    startGame(broadcast: false)
+                } else if msg.kind == "place" {
+                    let pt = BaghPoint(r: msg.r1, c: msg.c1)
+                    if engine.goatTurn, engine.goatsInHand > 0, engine.board[pt] == .empty {
+                        engine.placeGoat(pt)
+                        afterGoatTurn()
+                    }
+                } else if msg.kind == "move" {
+                    let src = BaghPoint(r: msg.r1, c: msg.c1)
+                    let dst = BaghPoint(r: msg.r2, c: msg.c2)
+                    if engine.goatTurn {
+                        engine.moveGoat(BaghGoatMove(src: src, dst: dst))
+                        selected = nil; dests = []
+                        afterGoatTurn()
+                    } else if let m = engine.tigerMoves().first(where: { $0.src == src && $0.dst == dst }) {
+                        engine.moveTiger(m)
+                        selected = nil; dests = []
+                        music.setLevel(currentLevel())
+                        if !checkDone() { afterTigerTurn() }
+                    }
+                }
+            }
+            sharePlay.listen()
+        }
+        .onDisappear {
+            sharePlay.teardown()
+        }
+        .onChange(of: engine.captured) { oldVal, newVal in
+            if newVal > oldVal && !musicMuted {
+                GameVoice.play(clip: "bagh_khayo", nepali: "बाघले खायो", romanized: "bagh le khayo")
+            }
+        }
     }
 
     private var boardView: some View {
         GeometryReader { geo in
-            boardLayer(side: min(geo.size.width, geo.size.height))
+            let side = min(geo.size.width, geo.size.height)
+            boardLayer(side: side)
+                .frame(width: side, height: side)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -494,8 +569,8 @@ struct BaghChalView: View {
                         .position(xy(p))
                 }
 
-                // Placement-phase targets: faint dots on empty points.
-                if engine.goatsInHand > 0, phase == .playing {
+                // Placement-phase targets: faint dots on empty points (only on goats' turn).
+                if engine.goatsInHand > 0, engine.goatTurn, phase == .playing {
                     ForEach(engine.placements(), id: \.self) { p in
                         Circle()
                             .fill(Color.green.opacity(0.25))
@@ -589,12 +664,13 @@ struct BaghChalView: View {
             // there is no hint button at all: both sides think for themselves.
             if !twoPlayer {
                 Button {
+                    guard hint == nil, !passNotice, let suggestion = goatHint(engine) else { return }
                     if hintsLeft > 0 {
-                        hint = goatHint(engine)
+                        hint = suggestion
                         hintsLeft -= 1
                     } else if totalXP >= 5 {
                         totalXP -= 5
-                        hint = goatHint(engine)
+                        hint = suggestion
                     } else {
                         hintDenied = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
@@ -608,13 +684,26 @@ struct BaghChalView: View {
                           systemImage: "lightbulb.fill")
                 }
                 .buttonStyle(.bordered)
-                .disabled(!engine.goatTurn || tigerThinking || phase != .playing)
+                .disabled(!engine.goatTurn || tigerThinking || passNotice || hint != nil || phase != .playing)
                 Text("⭐ \(totalXP) XP")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
             Button("Restart") { startGame() }
                 .buttonStyle(.bordered)
+            Button {
+                if sharePlay.isConnected {
+                    sharePlay.leave()
+                } else {
+                    twoPlayer = true
+                    sharePlay.startSharePlay()
+                }
+            } label: {
+                Label(sharePlay.isConnected ? "Live" : "FaceTime",
+                      systemImage: sharePlay.isConnected ? "video.fill" : "shareplay")
+            }
+            .buttonStyle(.bordered)
+            .tint(sharePlay.isConnected ? .green : .blue)
             Button {
                 musicMuted.toggle()
                 music.isMuted = musicMuted
@@ -670,7 +759,7 @@ struct BaghChalView: View {
 
     // MARK: Game flow
 
-    private func startGame() {
+    private func startGame(broadcast: Bool = true) {
         narrator.stop()
         engine.reset()
         selected = nil
@@ -685,6 +774,9 @@ struct BaghChalView: View {
         hintsLeft = 3
         phase = .playing
         music.start(level: 0)
+        if broadcast && sharePlay.isConnected {
+            sharePlay.send(BaghChalSharePlayMessage(kind: "reset", r1: 0, c1: 0, r2: 0, c2: 0))
+        }
     }
 
     /// Music intensity follows the danger: calm while placing, drums and
@@ -705,6 +797,9 @@ struct BaghChalView: View {
                 guard engine.board[p] == .empty else { return }
                 hint = nil
                 engine.placeGoat(p)
+                if sharePlay.isConnected {
+                    sharePlay.send(BaghChalSharePlayMessage(kind: "place", r1: p.r, c1: p.c, r2: 0, c2: 0))
+                }
                 afterGoatTurn()
                 return
             }
@@ -717,6 +812,9 @@ struct BaghChalView: View {
                 if dests.contains(p) {
                     hint = nil
                     engine.moveGoat(BaghGoatMove(src: s, dst: p))
+                    if sharePlay.isConnected {
+                        sharePlay.send(BaghChalSharePlayMessage(kind: "move", r1: s.r, c1: s.c, r2: p.r, c2: p.c))
+                    }
                     selected = nil; dests = []
                     afterGoatTurn()
                     return
@@ -736,6 +834,9 @@ struct BaghChalView: View {
                let m = engine.tigerMoves().first(where: { $0.src == s && $0.dst == p }) {
                 hint = nil
                 engine.moveTiger(m)
+                if sharePlay.isConnected {
+                    sharePlay.send(BaghChalSharePlayMessage(kind: "move", r1: s.r, c1: s.c, r2: p.r, c2: p.c))
+                }
                 selected = nil; dests = []
                 music.setLevel(currentLevel())
                 if checkDone() { return }
@@ -811,7 +912,9 @@ struct BaghChalView: View {
         guard o != .playing else { return false }
         result = o
         phase = .done
-        music.playStinger(win: o == .goatsWin)
+        if o != .goatsWin {
+            music.playStinger(win: false)
+        }
         // XP: win 10, finish 2 — max 3 paid games a day.
         // 2-player is just for fun: no XP, so nobody farms the board
         // with a friend as a punching bag. The cap is shared with the

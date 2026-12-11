@@ -48,6 +48,7 @@ struct ChessSoloView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var music = ChessMusic()
+    @StateObject private var sharePlay = ChessSharePlayManager()
 
     @State private var position = ChessPosition(fen: ChessPosition.startFEN)
     @State private var selected: ChessSquare?
@@ -66,9 +67,26 @@ struct ChessSoloView: View {
     /// False until a mode is picked — the picker shows first, and
     /// only then do you get into the game (Som, 2026-12-03).
     @State private var gameStarted = false
+    @State private var gameGen = 0
 
     private var twoPlayer: Bool { mode == 0 }
     private var difficulty: Int { mode == 2 ? 2 : 1 }
+
+    private func nepaliPieceInfo(_ kind: ChessPieceKind) -> (clip: String, ne: String, rom: String, en: String) {
+        switch kind {
+        case .king: return ("chess_raja", "राजा", "Raja", "King")
+        case .queen: return ("chess_rani", "रानी", "Rani", "Queen")
+        case .rook: return ("chess_hatti", "हात्ती", "Hatti", "Rook")
+        case .bishop: return ("chess_unt", "ऊँट", "Unt", "Bishop")
+        case .knight: return ("chess_ghoda", "घोडा", "Ghoda", "Knight")
+        case .pawn: return ("chess_sipahi", "सिपाही", "Sipahi", "Pawn")
+        }
+    }
+
+    private var selectedNepaliPiece: (clip: String, ne: String, rom: String, en: String)? {
+        guard let sq = selected, let piece = position.board[sq.rank][sq.file] else { return nil }
+        return nepaliPieceInfo(piece.kind)
+    }
 
     private var boardTheme: ChessBoardTheme {
         ChessBoardTheme(rawValue: boardThemeRaw) ?? .classic
@@ -167,7 +185,10 @@ struct ChessSoloView: View {
         let pieces = capturedPieces(by: color)
         let advantage = materialAdvantage(for: color)
         if !pieces.isEmpty || advantage > 0 {
-            HStack(spacing: 2) {
+            HStack(spacing: 4) {
+                Text("Captured:")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
                 Text(color == .white ? "⚪" : "⚫").font(.caption)
                 ForEach(pieces.indices, id: \.self) { i in
                     ChessPieceArt(piece: ChessPiece(kind: pieces[i], color: color == .white ? .black : .white),
@@ -192,7 +213,26 @@ struct ChessSoloView: View {
             }
         }
         .onAppear { music.start() }
-        .onDisappear { music.stop() }
+        .onAppear {
+            sharePlay.onRemotePosition = { fen, isReset in
+                mode = 0
+                gameStarted = true
+                if isReset {
+                    newGame(broadcast: false)
+                } else {
+                    position = ChessPosition(fen: fen)
+                    selected = nil
+                    legalTargets = []
+                    music.sfxMove()
+                    checkEnd()
+                }
+            }
+            sharePlay.listen()
+        }
+        .onDisappear {
+            music.stop()
+            sharePlay.teardown()
+        }
         .onChange(of: scenePhase) { _, newPhase in
             // Like the web parking its music while the tab is
             // hidden: stop in the background, resume on return.
@@ -335,8 +375,28 @@ struct ChessSoloView: View {
                 Button("⇅ Flip") { orientation = orientation.opposite }
                     .buttonStyle(.bordered)
                     .font(.caption)
+                Button {
+                    if sharePlay.isConnected {
+                        sharePlay.leave()
+                    } else {
+                        mode = 0
+                        sharePlay.startSharePlay()
+                    }
+                } label: {
+                    Image(systemName: sharePlay.isConnected ? "video.fill" : "shareplay")
+                }
+                .buttonStyle(.bordered)
+                .tint(sharePlay.isConnected ? .green : .blue)
+                .font(.caption)
             }
             .padding(.horizontal, 8)
+            if let spMsg = sharePlay.infoMessage {
+                Text(spMsg)
+                    .font(.caption2)
+                    .foregroundStyle(sharePlay.isConnected ? .green : .secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+            }
 
             if let resultLine {
                 Text(resultLine)
@@ -365,9 +425,22 @@ struct ChessSoloView: View {
                 Text("🤖 Computer is thinking…")
                     .foregroundStyle(.secondary)
             } else if position.isInCheck(position.turn) {
-                Text("⚠️ Check!")
+                Text("⚠️ चेक! · Check!")
                     .font(.headline)
                     .foregroundStyle(.red)
+            } else if let info = selectedNepaliPiece {
+                Button {
+                    GameVoice.play(clip: info.clip, nepali: info.ne, romanized: info.rom)
+                } label: {
+                    Label("🇳🇵 \(info.ne) · \(info.rom) (\(info.en))", systemImage: "speaker.wave.2.fill")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.orange.opacity(0.14))
+                        .foregroundStyle(.orange)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
             }
 
             // What the top player has taken.
@@ -385,7 +458,7 @@ struct ChessSoloView: View {
                             ForEach(displayFiles, id: \.self) { file in
                                 let square = ChessSquare(file: file, rank: rank)
                                 let piece = position.board[rank][file]
-                                let isLight = (rank + file) % 2 == 0
+                                let isLight = (rank + file) % 2 == 1
                                 let isSelected = selected == square
                                 let isLastMove = lastMove?.from == square || lastMove?.to == square
                                 let isTarget = legalTargets.contains { $0.to == square }
@@ -432,9 +505,13 @@ struct ChessSoloView: View {
                 .frame(width: side, height: side)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .aspectRatio(1, contentMode: .fit)
+            .padding(.horizontal, 4)
 
-            // What the bottom player has taken.
+            // What the bottom player has taken — hugs right below the board.
             capturedStrip(for: bottomColor)
+
+            Spacer(minLength: 0)
 
             if let errorMessage {
                 Text(errorMessage).foregroundStyle(.red).font(.caption)
@@ -462,7 +539,8 @@ struct ChessSoloView: View {
         }
     }
 
-    private func newGame() {
+    private func newGame(broadcast: Bool = true) {
+        gameGen += 1
         position = ChessPosition(fen: ChessPosition.startFEN)
         selected = nil
         legalTargets = []
@@ -471,6 +549,9 @@ struct ChessSoloView: View {
         xpPaid = 0
         errorMessage = nil
         aiThinking = false
+        if broadcast && sharePlay.isConnected {
+            sharePlay.sendPosition(fen: position.fen(), isReset: true)
+        }
     }
 
     private func tap(_ square: ChessSquare) {
@@ -523,27 +604,41 @@ struct ChessSoloView: View {
         selected = nil
         legalTargets = []
         if wasCapture { music.sfxCapture() } else { music.sfxMove() }
+        if sharePlay.isConnected {
+            sharePlay.sendPosition(fen: position.fen())
+        }
         checkEnd()
-        if !isFinished && position.isInCheck(position.turn) { music.sfxCheck() }
+        if !isFinished && position.isInCheck(position.turn) {
+            music.sfxCheck()
+            GameVoice.play(clip: "chess_check", nepali: "चेक", romanized: "check")
+        }
         guard !isFinished else { return }
         // 2-player: the other human moves next — no computer reply.
         guard !twoPlayer else { return }
-        // Computer's turn (Black).
+        // Computer's turn (Black) — compute minimax off @MainActor and
+        // guard with gameGen so tapping New game / Modes mid-think
+        // never applies a stale reply onto a fresh board.
         aiThinking = true
         let depth = difficulty
-        Task {
+        let snapshot = position
+        let gen = gameGen
+        Task.detached(priority: .userInitiated) {
             // A beat so the move lands visibly before the reply.
             try? await Task.sleep(nanoseconds: 350_000_000)
-            let reply = ChessAI.bestMove(in: position, depth: depth)
+            let reply = ChessAI.bestMove(in: snapshot, depth: depth)
             await MainActor.run {
+                guard gen == gameGen else { return }
                 aiThinking = false
-                guard let reply else { return }
+                guard !isFinished, let reply else { return }
                 let aiCapture = isCapture(reply)
                 position = position.applying(reply)
                 lastMove = reply
                 if aiCapture { music.sfxCapture() } else { music.sfxMove() }
                 checkEnd()
-                if !isFinished && position.isInCheck(position.turn) { music.sfxCheck() }
+                if !isFinished && position.isInCheck(position.turn) {
+                    music.sfxCheck()
+                    GameVoice.play(clip: "chess_check", nepali: "चेक", romanized: "check")
+                }
             }
         }
     }

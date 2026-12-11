@@ -37,6 +37,13 @@ struct GharApp: App {
                     // restore the parent — otherwise the app opens
                     // signed out, exactly as before accounts existed.
                     await auth.restoreSession()
+                    // Ask for notification permission on app load
+                    // (first launch only — no-ops once the parent has
+                    // answered) and, when granted, turn BOTH kinds on:
+                    // streak reminders and duel-game notifications.
+                    // Runs after restoreSession so the server game flag
+                    // can be posted in the same pass when signed in.
+                    await PushManager.shared.requestOnLaunchIfNeeded()
                     // Sync FIRST: the active learner's progress (no-ops
                     // when signed out or when no learner is picked).
                     // It must not wait behind the StoreKit claim below —
@@ -69,10 +76,35 @@ struct GharApp: App {
                     // parent had already seen the notification. (The
                     // AppDelegate also clears it; both are idempotent.)
                     if phase == .active {
+                        WidgetSharedStore.syncFromApp()
                         Task { try? await UNUserNotificationCenter.current().setBadgeCount(0) }
+                        // Default game notifications on when the app comes
+                        // to the front — a parent who allowed notifications
+                        // in Settings while the app was backgrounded
+                        // otherwise wouldn't get the default-on until the
+                        // next sign-in or dashboard scroll. No-ops when
+                        // the parent already chose, when it's already on,
+                        // or when permission isn't granted.
+                        Task { await PushManager.shared.registerIfNeeded() }
+                        Task { await PushManager.shared.defaultGameNotificationsIfAllowed() }
+                        Task { await PushManager.shared.defaultStreakRemindersIfAllowed() }
                     }
-                    if phase == .active || phase == .background {
+                    if phase == .active {
                         Task { await sync.syncNow() }
+                    } else if phase == .background {
+                        WidgetSharedStore.syncFromApp()
+                        var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+                        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "GharBackgroundSync") {
+                            UIApplication.shared.endBackgroundTask(bgTaskID)
+                            bgTaskID = .invalid
+                        }
+                        Task {
+                            await sync.syncNow()
+                            if bgTaskID != .invalid {
+                                UIApplication.shared.endBackgroundTask(bgTaskID)
+                                bgTaskID = .invalid
+                            }
+                        }
                     }
                 }
         }

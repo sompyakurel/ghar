@@ -17,10 +17,10 @@
 <body>
 
 <h1>Ghar: Learn Nepali — Privacy Policy</h1>
-<p class="updated">Effective December 4, 2026</p>
+<p class="updated">Effective December 8, 2026</p>
 
 <div class="summary">
-<p><strong>The short version:</strong> Ghar is a language-learning app made for children and their families. A parent creates an account with an email address so a child's progress can sync across devices and family members can play together. Children are identified by first name only — never a full name. There is no advertising, no analytics, and no third-party tracking. Voice recordings never leave the device.</p>
+<p><strong>The short version:</strong> Ghar is a language-learning app made for children and their families. A parent creates an account with an email address so a child's progress can sync across devices and family members can play together. Children are identified by first name only — never a full name. There is no advertising, no analytics, and no third-party tracking. Voice recordings and camera frames never leave the device.</p>
 </div>
 
 <p><strong>Looking for the website?</strong> This policy covers the Ghar iOS app. The Ghar website (gharlearn.com) works differently and has its own privacy policy: <a href="https://gharlearn.com/privacy.html">gharlearn.com/privacy</a>.</p>
@@ -29,9 +29,9 @@
 <p>Ghar is built around a parent-held account. A parent signs in with an email address and a one-time code sent to that email. The account holds one or more learner profiles, each identified by first name only.</p>
 <p>When signed in, the app syncs the following to our server so progress is kept across devices and can be shared between the app and the website:</p>
 <ul>
-  <li>The parent's email address (used only for sign-in codes and account recovery)</li>
+  <li>The parent's email address (used for sign-in codes, account recovery, and the weekly summary email — see below)</li>
   <li>Each learner's first name</li>
-  <li>Learning progress: XP, words heard, lessons and decks completed, missions, writing practice, and quiz results</li>
+  <li>Learning progress: XP, words heard, lessons and decks completed, missions, writing practice, quiz results, and certificate award date</li>
   <li>Streaks and daily-challenge progress</li>
   <li>Decorations owned in the in-app shop, and the learner's My Ghar room and virtual pet</li>
   <li>Whether the family has unlocked Ghar Premium, and on which purchase method (Apple or the website)</li>
@@ -40,13 +40,19 @@
 <p>You can use Ghar without signing in. Without an account, progress stays only on the device and cannot sync, and features that need other players (leaderboards, friend games) are unavailable.</p>
 
 <h2>Streak reminders (optional push notifications)</h2>
-<p>A parent can choose to turn on streak reminders in the Parents dashboard. When on, the app sends the device's push-notification token to our server so we can send at most one reminder a day, at 7 PM Eastern, when a child's streak is at risk — only when the child hasn't practiced that day. The token is keyed to the parent, never to a child, and the reminder itself contains only the child's first name and streak count. Turning reminders off, signing out, or deleting the account removes the token from our server, and no further reminders are sent. Reminders are entirely optional; the app works fully without them. Delivery goes through Apple's push notification service, under Apple's privacy policy.</p>
+<p>Streak reminders are on by default once notifications are allowed, and a parent can turn them off at any time in the Parents dashboard. When on, the app sends the device's push-notification token to our server so we can send at most one reminder a day, at 7 PM Eastern, when a child's streak is at risk — only when the child hasn't practiced that day. The token is keyed to the parent, never to a child, and the reminder itself contains only the child's first name and streak count. Turning reminders off, signing out, or deleting the account removes the token from our server, and no further reminders are sent. Reminders are entirely optional; the app works fully without them. Delivery goes through Apple's push notification service, under Apple's privacy policy.</p>
 
 <h2>Friend-game notifications (optional push notifications)</h2>
 <p>A parent can choose to turn on game notifications in the Parents dashboard, separately from streak reminders. When on, the server sends a notification to the parent's device when a friend challenges one of their children, when it is their child's turn in Chess or Bagh-Chal, or when a duel finishes — so the child can tap it and jump straight into that game. The notification names only the children's first names and the game; it contains no scores, no chat, and no other personal information. Game notifications are on by default once notifications are allowed, and a parent can turn them off at any time in the Parents dashboard. Turning them off, signing out, or deleting the account stops them; deleting the account also removes the game-notification preference from our server. Like streak reminders, they are entirely optional, and delivery goes through Apple's push notification service, under Apple's privacy policy.</p>
 
+<h2>Weekly summary email</h2>
+<p>A parent receives a short weekly summary email every Sunday at 9 AM Eastern, with each child's week — XP earned, streak, and what they practiced. It is sent to the parent's email address (the account email) and contains only the children's first names and their learning progress. The summary is on by default, and a parent can turn it off at any time in the Parents dashboard or from the unsubscribe link in the email itself. Turning it off stops the emails; it does not affect the account or the child's progress. No summary is sent in a week when a child did not practice. We send no marketing email, and we never sell the parent's email address or share it for marketing.</p>
+
 <h2>Information that stays on your device</h2>
 <p><strong>Voice recordings never leave the device.</strong> Ghar includes features that use the microphone — recording a "teach-back" for a family member to check, and pronunciation practice where a child records their voice and compares it with the model. These recordings are stored only on the device (practice recordings are temporary and are deleted when you leave the screen). They are never uploaded, transcribed, or shared.</p>
+<p><strong>Camera and AR (Bhunte's House Hunt) stay 100% on-device.</strong> Bhunte's House Hunt is an optional feature requiring grown-up approval (a parental hold gate) before first camera enable on the device; that approval is remembered locally so the parent does not have to re-approve on every session. When used, our bundled on-device CoreML model together with Apple's Vision and ARKit frameworks inspect the live camera frame in memory to recognize a closed list of everyday household objects and colors in Nepali. On-device face detection pauses recognition automatically when a close-up face appears in the scanning area — no facial template is created or stored, and nobody is identified. Frames are discarded immediately in memory, never saved to Photos or disk, and never sent over the network to our server or any third party. You can also use Demo Room mode without enabling the camera, and the rest of Ghar works fully without camera access.</p>
+<p><strong>Home and Lock Screen Widget data stays on-device.</strong> Your current streak, XP total, and word of the day are stored locally in the app's shared iOS App Group container so the Ghar widget can display them on your Home or Lock Screen.</p>
+<p><strong>Certificates and sharing.</strong> Your custom certificate name, title choice, color theme, and optional personal message stay on your device (when signed in, only the official award date is recorded on our server). Sharing a certificate image or summary text happens only when you explicitly choose an app in the iOS Share sheet.</p>
 
 <h2>Leaderboards, leagues, and friend games (optional)</h2>
 <p>If — and only if — a user chooses to join a leaderboard group, the app sends the following to our server so the group can see its standings:</p>
@@ -54,9 +60,10 @@
   <li>The nickname the user picks for themselves</li>
   <li>The code of the group they created or joined</li>
   <li>Their scores: total XP, best quiz streak, total correct quiz answers, missions completed, and current daily streak</li>
-  <li>Weekly league placement, reaction stickers sent to other players, and friend-game results</li>
+  <li>Weekly league placement, reaction stickers sent to other players, and friend-game moves, scores, finishing times, and results visible to the other player</li>
 </ul>
-<p>That is all. The leaderboard does not collect a real name, email address, device identifier, location, or any other information. Nicknames and scores are visible to other members of the same group. Leaderboard data is transmitted over an encrypted (HTTPS) connection and stored on our own server.</p>
+<p>That is all. The leaderboard does not collect a real name, email address, device identifier, location, or any other information. Nicknames, scores, and friend-game activity are visible to other members of the same private group. Leaderboard and friend-game data is transmitted over an encrypted (HTTPS) connection and stored on our own server.</p>
+<p><strong>Live SharePlay games over FaceTime (optional):</strong> When players choose to play live Chess or Bagh-Chal during a FaceTime call, game moves are exchanged with the other FaceTime participants through Apple's SharePlay service under Apple's privacy policy. Ghar does not access, record, or store FaceTime audio or video.</p>
 <p><strong>Removing leaderboard data:</strong> Tap "Delete my scores" in the app at any time to permanently delete a player's scores from the server. Groups with no activity for 365 days are automatically deleted, along with their scores.</p>
 
 <h2>Deleting your account</h2>
@@ -66,7 +73,7 @@
 <p>The optional "Ghar Premium" in-app purchase is processed entirely by Apple. We never receive or store payment card details. Family Sharing of the purchase is handled by Apple under Apple's own privacy policy. Buying Premium on the website instead is processed by our payment provider there and is covered by the website's privacy policy.</p>
 
 <h2>Third parties</h2>
-<p>Ghar contains no advertising, no analytics services, and no third-party tracking of any kind. We do not sell, rent, or share information with third parties for marketing. The only external services involved are the hosting for our own server (which stores the account and leaderboard data described above) and Apple, for in-app purchases.</p>
+<p>Ghar contains no advertising, no analytics services, and no third-party tracking of any kind. We do not sell, rent, or share information with third parties for marketing. The external services used solely to run the app's features are our server hosting (for account sync, leaderboards, and friend games), transactional email delivery (for one-time sign-in codes and optional weekly parent summaries), and Apple services for in-app purchases, optional push notifications, and optional FaceTime SharePlay games.</p>
 
 <h2>Children's privacy</h2>
 <p>Ghar is designed for children, including children under 13. A parent or guardian creates the account and adds learner profiles using first names only — a child never enters their own full name, email address, or any other personal information. We collect a child's learning progress only to run the app's features (sync, leaderboards, friend games) and never use it for advertising or any other purpose. A nickname does not have to be a real name, and we encourage children to use a fun nickname rather than their real name. Parents or guardians can delete a child's leaderboard scores at any time using "Delete my scores" in the app, delete the whole account as described above, or contact us at the email below and ask us to remove data.</p>

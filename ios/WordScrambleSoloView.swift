@@ -74,6 +74,7 @@ struct WordScrambleSoloView: View {
     @AppStorage("ghar.scramble.best.easy") private var bestEasy = 0
     @AppStorage("ghar.scramble.best.med") private var bestMed = 0
     @AppStorage("ghar.scramble.best.hard") private var bestHard = 0
+    @AppStorage("ghar.scramble.devanagari") private var useDevanagari = false
     @Environment(\.dismiss) private var dismiss
 
     @State private var difficulty: Difficulty = .med
@@ -96,13 +97,23 @@ struct WordScrambleSoloView: View {
         return words[index]
     }
 
+    private var currentAnswerTiles: [String] {
+        current?.answerTiles ?? []
+    }
+
     private var currentAnswer: String {
-        current?.word.romanized.lowercased() ?? ""
+        currentAnswerTiles.joined()
+    }
+
+    private var builtTiles: [String] {
+        guard let current else { return [] }
+        return built.compactMap { idx in
+            current.scrambledTiles.indices.contains(idx) ? current.scrambledTiles[idx] : nil
+        }
     }
 
     private var builtText: String {
-        guard let current else { return "" }
-        return built.map { String(current.scrambled[current.scrambled.index(current.scrambled.startIndex, offsetBy: $0)]) }.joined()
+        builtTiles.joined()
     }
 
     private var elapsedMs: Int {
@@ -180,6 +191,12 @@ struct WordScrambleSoloView: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal)
+                        Picker("Script", selection: $useDevanagari) {
+                            Text("ABC Romanized").tag(false)
+                            Text("नेपाली Devanagari").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal)
                         ForEach(Difficulty.allCases, id: \.self) { diff in
                             Button {
                                 difficulty = diff
@@ -241,35 +258,40 @@ struct WordScrambleSoloView: View {
                     .padding()
                 } else if let current {
                     VStack(spacing: 14) {
-                        Text(current.word.devanagari)
-                            .font(.system(size: 44)).bold()
+                        Text(useDevanagari ? current.word.romanized : current.word.devanagari)
+                            .font(.system(size: useDevanagari ? 34 : 44)).bold()
                         Text("Hint: \(current.word.english)")
                             .foregroundStyle(.secondary)
-                        Button("🔊 Hear it") { DuelAudio.play(audioUrl: current.word.audioUrl) }
-                            .buttonStyle(.bordered)
-                        // The word being built, as tiles.
-                        HStack(spacing: 4) {
-                            ForEach(0..<currentAnswer.count, id: \.self) { i in
-                                Text(i < builtText.count
-                                     ? String(builtText[builtText.index(builtText.startIndex, offsetBy: i)])
-                                     : "＿")
+                        Button("🔊 Hear it") {
+                            if current.word.hasAudio ?? true, !current.word.audioUrl.isEmpty {
+                                DuelAudio.play(audioUrl: current.word.audioUrl)
+                            } else {
+                                NepaliSpeaker.say(nepali: current.word.devanagari, romanized: current.word.romanized)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        // The word being built, as wrapping tiles so long Hard words never clip.
+                        FlowLayout(spacing: 4) {
+                            ForEach(0..<currentAnswerTiles.count, id: \.self) { i in
+                                Text(i < builtTiles.count ? builtTiles[i] : "＿")
                                     .font(.title2).bold()
-                                    .frame(width: 30, height: 40)
+                                    .frame(minWidth: useDevanagari ? 38 : 30, minHeight: 40)
+                                    .padding(.horizontal, useDevanagari ? 4 : 0)
                                     .background(Color(.secondarySystemBackground))
                                     .clipShape(RoundedRectangle(cornerRadius: 8))
                             }
                         }
+                        .padding(.horizontal)
                         // The scrambled letters, as tappable tiles.
-                        // (FlowLayout is shared with the parent
-                        // dashboard — the flow wraps long words.)
                         FlowLayout(spacing: 8) {
-                            ForEach(Array(current.scrambled.enumerated()), id: \.offset) { offset, ch in
-                                Button(String(ch)) {
-                                    guard !built.contains(offset), built.count < currentAnswer.count else { return }
+                            ForEach(Array(current.scrambledTiles.enumerated()), id: \.offset) { offset, tile in
+                                Button(tile) {
+                                    guard !built.contains(offset), built.count < currentAnswerTiles.count else { return }
                                     built.append(offset)
                                 }
                                 .font(.title2).bold()
-                                .frame(width: 44, height: 48)
+                                .frame(minWidth: 44, minHeight: 48)
+                                .padding(.horizontal, useDevanagari ? 6 : 0)
                                 .background(built.contains(offset) ? Color.gray.opacity(0.3) : Color.orange.opacity(0.25))
                                 .clipShape(RoundedRectangle(cornerRadius: 10))
                                 .disabled(built.contains(offset))
@@ -279,7 +301,7 @@ struct WordScrambleSoloView: View {
                         HStack(spacing: 12) {
                             Button("Check") { check() }
                                 .buttonStyle(.borderedProminent)
-                                .disabled(built.count != currentAnswer.count || solvedCurrent)
+                                .disabled(built.count != currentAnswerTiles.count || solvedCurrent)
                             Button("Clear") { built = [] }
                                 .buttonStyle(.bordered)
                             Button("Skip") { next(missed: true) }
@@ -307,7 +329,10 @@ struct WordScrambleSoloView: View {
                         Button("New game") { deal() }
                     }
                     ToolbarItem(placement: .primaryAction) {
-                        Button("Change difficulty") { words = [] }
+                        Button("Change difficulty") {
+                            solvedCurrent = false
+                            words = []
+                        }
                     }
                 }
             }
@@ -328,19 +353,20 @@ struct WordScrambleSoloView: View {
             .filter { $0.id != "alphabet" }
             .flatMap { $0.words }
             .filter { word in
-                let n = word.romanized.count
-                guard band.contains(n) else { return false }
-                let key = word.romanized.lowercased()
+                let tiles = SoloScrambleWord.makeTiles(for: word, devanagari: useDevanagari)
+                guard band.contains(tiles.count) else { return false }
+                let key = tiles.joined()
                 guard !seen.contains(key) else { return false }
                 seen.insert(key)
                 return true
             }
         let picked = Array(candidates.shuffled().prefix(6))
-        words = picked.map { SoloScrambleWord(word: $0) }
+        words = picked.map { SoloScrambleWord(word: $0, devanagari: useDevanagari) }
         index = 0
         built = []
         feedback = nil
         missedCurrent = false
+        solvedCurrent = false
         solvedCount = 0
         startedAt = Date()
         penaltyMs = 0
@@ -363,13 +389,20 @@ struct WordScrambleSoloView: View {
             feedback = "✅ Solved!"
             feedbackGood = true
             solvedCurrent = true
+            let currentIndex = index
+            let currentWordID = current?.word.id
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-                // Only advance if we're still on this word — a Skip
-                // in the window already moved on (and reset the flag).
-                if solvedCurrent { next(missed: false) }
+                // Only advance if we're still on this exact word — a Skip,
+                // New game, or Change difficulty in the window resets state.
+                if solvedCurrent, index == currentIndex, current?.word.id == currentWordID {
+                    next(missed: false)
+                }
             }
         } else {
             missedCurrent = true
+            if let wordID = current?.word.id {
+                QuizMissed.noteMiss(wordID)
+            }
             penaltyMs += 5000
             // The Map Quiz buzz + error vibration on a wrong check
             // (2026-12-03, Som) — a wrong guess is felt as well as seen.
@@ -385,6 +418,11 @@ struct WordScrambleSoloView: View {
         // We pay it as we go so a quit mid-game still keeps what
         // was earned; the 30/day cap is enforced by the helper.
         solvedCurrent = false
+        if missed, let wordID = current?.word.id {
+            QuizMissed.noteMiss(wordID)
+        } else if !missed, !missedCurrent, let wordID = current?.word.id {
+            QuizMissed.noteMastered(wordID)
+        }
         if !missed && current != nil {
             let pay = missedCurrent ? 2 : 5
             let got = SoloGameRewards.award(game: "scramble", xp: pay, maxPaidGames: 0, maxXP: 30)
@@ -413,19 +451,29 @@ struct WordScrambleSoloView: View {
 /// buildable — the same deal as the duel.
 fileprivate struct SoloScrambleWord {
     let word: Word
-    let scrambled: String
+    let answerTiles: [String]
+    let scrambledTiles: [String]
 
-    init(word: Word) {
+    static func makeTiles(for word: Word, devanagari: Bool) -> [String] {
+        if devanagari {
+            let clean = word.devanagari.replacingOccurrences(of: " ", with: "")
+            return Array(clean).map { String($0) }
+        } else {
+            return Array(word.romanized.lowercased()).map { String($0) }
+        }
+    }
+
+    init(word: Word, devanagari: Bool) {
         self.word = word
-        var letters = Array(word.romanized.lowercased())
+        let tiles = Self.makeTiles(for: word, devanagari: devanagari)
+        self.answerTiles = tiles
         // Don't hand them the answer: reshuffle until it differs.
-        var shuffled = letters.shuffled()
+        var shuffled = tiles.shuffled()
         var guardCount = 0
-        while String(shuffled) == word.romanized.lowercased() && guardCount < 10 {
-            shuffled = letters.shuffled()
+        while shuffled == tiles && guardCount < 10 {
+            shuffled = tiles.shuffled()
             guardCount += 1
         }
-        letters = shuffled
-        self.scrambled = String(letters)
+        self.scrambledTiles = shuffled
     }
 }

@@ -224,6 +224,23 @@ final class AuthService: ObservableObject {
             await PushManager.shared.syncGamePref()
             await PushManager.shared.registerIfNeeded()
         }
+        // Default to the only learner: when a family has exactly one
+        // child, make them the active learner right at sign-in, so the
+        // kid lands straight on Play without having to tap the picker.
+        // 'Add learner' stays in the sign-in screen and the Parent
+        // Dashboard for families who want more kids, and the picker
+        // still appears when there are 2+ learners to choose between.
+        // The switch runs the normal merge, so local progress from
+        // before sign-in still lands in this child's server record.
+        if children.count == 1 {
+            let only = children[0]
+            let current = UserDefaults.standard.string(forKey: "ghar.account.childId") ?? ""
+            if current != only.id {
+                Task {
+                    await SyncEngine.shared.switchToChild(childId: only.id, name: only.name)
+                }
+            }
+        }
     }
 
     private func clearLocalSession() {
@@ -283,6 +300,10 @@ final class AuthService: ObservableObject {
         case 200...299:
             return data
         case 401:
+            // Any 401 on an authorized request means the session token is
+            // dead/revoked — clear local session so the UI doesn't stay
+            // stuck in a broken signed-in state.
+            if authorized { clearLocalSession() }
             // 401 carries the server's own words ("Code expired or
             // incorrect" for a bad code, "Missing session token" for a
             // dead session) — keep them, they name the problem.

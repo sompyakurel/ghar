@@ -1,4 +1,5 @@
 import SwiftUI
+import Charts
 
 /// Parent dashboard (Phase 5): the website's parent dashboard, ported
 /// to the app — one card per child, straight from the server (GET
@@ -27,6 +28,14 @@ struct ParentDashboardView: View {
     @State private var errorMessage: String?
     @State private var expanded: Set<String> = []
     @State private var childToDelete: OverviewChild?
+    // Add a learner, right here in the dashboard (2026-12-05): the only
+    // way to add one used to be the sign-in screen, so a parent managing
+    // learners here had to leave to add another. Same field as the
+    // home-screen card — first name or nickname.
+    @State private var showingAddChild = false
+    @State private var newChildName = ""
+    @State private var addingChild = false
+    @State private var addChildError: String?
     @State private var showingSignIn = false
     // Streak reminders (2026-12-04): the parent's opt-in, and whether
     // notifications are denied in Settings (toggle can't deliver then).
@@ -34,6 +43,18 @@ struct ParentDashboardView: View {
     @State private var permissionDenied = false
     @State private var gameNotificationsOn = PushManager.shared.isGameEnabled
     @State private var gamePermissionDenied = false
+    // Weekly summary email (2026-12-06): the Sunday digest opt-in.
+    // Backend has had it since Nov 17 (POST /accounts/digest-pref)
+    // but the app never showed the toggle — only the website did.
+    // On by default, like game notifications.
+    @State private var weeklyEmailOn = false
+    /// Whether the parent explicitly set the weekly-email toggle.
+    /// Default-ON only applies while this is false; an explicit off
+    /// is always respected. Mirrors PushManager's gameExplicit.
+    /// @AppStorage (not a plain computed var) so it can be set from
+    /// inside .onChange, where self is immutable — a computed var's
+    /// setter counts as mutating self and won't compile there.
+    @AppStorage("ghar.digestExplicit") private var digestExplicit = false
 
     // MARK: - Lookups (from the pack + the unified shop catalog)
 
@@ -166,7 +187,26 @@ struct ParentDashboardView: View {
                     Button("Done") { dismiss() }
                 }
             }
-            .task { await load() }
+            .task {
+                await load()
+                // Default game notifications on when the dashboard opens,
+                // not just when the game card scrolls into view — the
+                // card's own .task only runs once it's on screen, so a
+                // parent who already allowed notifications (in Settings,
+                // or before sign-in) would otherwise see the toggle off
+                // until they scrolled down to it. This no-ops when the
+                // parent already chose, when it's already on, or when
+                // permission isn't granted.
+                await PushManager.shared.defaultGameNotificationsIfAllowed()
+                // Streak reminders too: default them on when
+                // notifications are allowed, same as game pings.
+                await PushManager.shared.defaultStreakRemindersIfAllowed()
+                // Weekly summary email: default it on the first time
+                // the dashboard opens, until the parent explicitly
+                // turns it off. Same rule as game notifications — an
+                // explicit off is always respected, never overridden.
+                await defaultWeeklyEmailIfNeeded()
+            }
             .sheet(isPresented: $showingSignIn) { SignInView() }
             .alert("Delete this learner?", isPresented: .init(
                 get: { childToDelete != nil },
@@ -197,7 +237,10 @@ struct ParentDashboardView: View {
             let data = try await AuthService.shared.authorizedData(path: "/accounts/me/overview", method: "GET", jsonBody: nil)
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase
-            overview = try decoder.decode(OverviewResponse.self, from: data)
+            let decoded = try decoder.decode(OverviewResponse.self, from: data)
+            overview = decoded
+            // Weekly email toggle follows the server value.
+            weeklyEmailOn = decoded.digestOptIn ?? false
         } catch {
             // A decode failure names the field (e.g. "writing.tracexp"),
             // so a shape mismatch can be fixed instead of guessed at.
@@ -232,7 +275,7 @@ struct ParentDashboardView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if overview.children.isEmpty {
-                    Text("No children yet — add one from the sign-in screen to get started.")
+                    Text("No learners yet — add one below to get started.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -240,8 +283,51 @@ struct ParentDashboardView: View {
                 ForEach(overview.children) { child in
                     childCard(child)
                 }
+                dinnerTableWordsCard
+                // Add a learner here in the dashboard. The new learner
+                // becomes active on the spot (same as the sign-in
+                // screen), and the list refreshes so they appear
+                // immediately. The server caps learners at 20 per
+                // account — if that's hit, the error names it.
+                if showingAddChild {
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("First name or nickname", text: $newChildName)
+                            .autocapitalization(.words)
+                            .disableAutocorrection(true)
+                            .textFieldStyle(.roundedBorder)
+                        if let addChildError {
+                            Text(addChildError)
+                                .font(.subheadline)
+                                .foregroundStyle(.red)
+                        }
+                        Button("Add learner") {
+                            Task {
+                                let name = newChildName.trimmingCharacters(in: .whitespaces)
+                                guard !name.isEmpty else { return }
+                                addingChild = true
+                                addChildError = nil
+                                defer { addingChild = false }
+                                if let child = await auth.createChild(name: name) {
+                                    newChildName = ""
+                                    showingAddChild = false
+                                    await SyncEngine.shared.switchToChild(childId: child.id, name: child.name)
+                                    await load()
+                                } else {
+                                    addChildError = auth.errorMessage ?? "Couldn't add that learner — try again."
+                                }
+                            }
+                        }
+                        .disabled(newChildName.trimmingCharacters(in: .whitespaces).isEmpty || addingChild || auth.isLoading)
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Button("Add a learner") { showingAddChild = true }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 streakReminderCard()
                 gameNotificationsCard()
+                weeklyEmailCard()
             }
             .padding()
         }
@@ -289,7 +375,20 @@ struct ParentDashboardView: View {
                 }
             }
         }
+        .onChange(of: weeklyEmailOn) { _, newValue in
+            Task {
+                // The parent explicitly set it (on or off) — record
+                // that so the default-on never overrides their choice.
+                digestExplicit = true
+                await setDigestPref(newValue)
+            }
+        }
         .onReceive(PushManager.shared.$isGameEnabled) { gameNotificationsOn = $0 }
+        // Streak toggle follows the manager too: the default-on can
+        // flip isEnabled after the .task below already read it, so
+        // without this the toggle would show off while streaks are
+        // actually on. Mirrors the game onReceive above.
+        .onReceive(PushManager.shared.$isEnabled) { remindersOn = $0 }
         .task {
             // If the parent denied notifications in Settings, the toggle
             // can't deliver — show it off with the Settings note.
@@ -355,6 +454,53 @@ struct ParentDashboardView: View {
         .padding()
         .background(Color(.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+
+    // MARK: - Weekly summary email (2026-12-06)
+
+    /// The parent's opt-in for the Sunday digest email: one email a
+    /// week (Sundays 9 AM ET) with each child's XP, streak, and what
+    /// they practiced. The backend has offered it since Nov 17
+    /// (digest_opt_in + POST /accounts/digest-pref) but only the
+    /// website dashboard showed the toggle — the app never did.
+    /// On by default, like game notifications; turn it off here.
+    private func weeklyEmailCard() -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Weekly summary email", isOn: $weeklyEmailOn)
+                .font(.headline)
+            Text("One email every Sunday with your child's week — XP earned, streak, and what they practiced. Sent to \(overview?.email ?? "your email"). On by default — turn it off here any time.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        .padding()
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+
+    /// Post the weekly-email preference to the server.
+    /// POST /accounts/digest-pref {opt_in}. The server mints the
+    /// unsubscribe token on opt-in and clears it on opt-out.
+    private func setDigestPref(_ on: Bool) async {
+        do {
+            let body = try JSONSerialization.data(withJSONObject: ["opt_in": on])
+            _ = try await AuthService.shared.authorizedData(
+                path: "/accounts/digest-pref", method: "POST", jsonBody: body)
+        } catch {
+            // The toggle already moved; a failed post leaves the server
+            // behind the UI. Surface it so the parent knows to retry.
+            errorMessage = (error as? AuthError)?.message ?? error.localizedDescription
+        }
+    }
+
+    /// Default the weekly email on the first time the dashboard opens.
+    /// Only while the parent never explicitly set it (on or off) and
+    /// the server still has it off. Flipping the toggle posts it via
+    /// the onChange above, so this only ever fires once.
+    private func defaultWeeklyEmailIfNeeded() async {
+        guard auth.isSignedIn else { return }
+        guard !digestExplicit else { return }
+        guard overview?.digestOptIn == false else { return }
+        weeklyEmailOn = true
     }
 
     // MARK: - Child card
@@ -465,6 +611,70 @@ struct ParentDashboardView: View {
         }
     }
 
+    // MARK: - Dinner Table Words (offline parent bridge)
+
+    private var dinnerTableWordsCard: some View {
+        let allWords = pack.decks.flatMap { $0.words }
+        let byID = Dictionary(allWords.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let missedIDs = QuizMissed.all.sorted { $0.value > $1.value }.map(\.key)
+        let shakyWords: [Word] = missedIDs.compactMap { byID[$0] }.prefix(5).map { $0 }
+        let displayWords: [Word] = shakyWords.isEmpty
+            ? Array(allWords.filter { $0.hasAudio ?? true }.prefix(5))
+            : shakyWords
+        let isShaky = !shakyWords.isEmpty
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("🍽️ Dinner Table Words")
+                    .font(.headline)
+                Spacer()
+                Text(isShaky ? "Shaky words" : "Quick practice")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text(isShaky
+                 ? "Words missed recently on this device — tap to hear and practice together at dinner or in the car."
+                 : "Tap any word to hear it out loud and practice together offline.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            ForEach(displayWords) { word in
+                Button {
+                    if word.hasAudio ?? true, !word.audioUrl.isEmpty {
+                        DuelAudio.play(audioUrl: word.audioUrl)
+                    } else {
+                        NepaliSpeaker.say(nepali: word.devanagari, romanized: word.romanized)
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "speaker.wave.2.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("\(word.devanagari) · \(word.romanized)")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(word.english)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 10)
+                    .background(Color(.secondarySystemBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding()
+        .background(Color(.systemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
     // MARK: - Progress section
 
     private func progressSection(_ child: OverviewChild, missions: [String: String], verifiedCount: Int, doneDecks: [Deck]) -> some View {
@@ -476,9 +686,38 @@ struct ParentDashboardView: View {
         let treasures = child.mystery?.items ?? []
         let missionOrder = pack.missions.map { $0.id } + TeenMissions.all.map { $0.id }
 
+        let totalWords = max(pack.decks.reduce(0) { $0 + $1.words.count }, 1)
+        let heardCount = progress?.heard?.values.reduce(0) { $0 + $1.count } ?? 0
+        let totalDecks = max(pack.decks.count, 1)
+        let totalMissions = max(missionOrder.count, 1)
+        let totalMap = max(MAP_PLACES.count, 1)
+        let mapFound = child.map?.found?.count ?? 0
+        let chartRows: [(label: String, pct: Double, color: Color)] = [
+            ("Lessons", min(Double(doneDecks.count) / Double(totalDecks), 1.0) * 100, .blue),
+            ("Words", min(Double(heardCount) / Double(totalWords), 1.0) * 100, .green),
+            ("Missions", min(Double(missions.count) / Double(totalMissions), 1.0) * 100, .orange),
+            ("Nepal Map", min(Double(mapFound) / Double(totalMap), 1.0) * 100, .purple),
+        ]
+
         return VStack(alignment: .leading, spacing: 10) {
             Text("Progress")
                 .font(.headline)
+            Chart(chartRows, id: \.label) { row in
+                BarMark(
+                    x: .value("Percent", row.pct),
+                    y: .value("Area", row.label)
+                )
+                .foregroundStyle(row.color.gradient)
+                .cornerRadius(6)
+                .annotation(position: .trailing, alignment: .leading) {
+                    Text("\(Int(row.pct.rounded()))%")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .chartXScale(domain: 0...115)
+            .chartXAxis(.hidden)
+            .frame(height: 120)
             statRow("Total XP", value: "\(child.xp ?? progress?.xp ?? 0)")
             statRow("Lessons done", value: "\(doneDecks.count) of \(pack.decks.count)")
             statRow("Missions completed", value: "\(missions.count) of \(totalMissions)" + (verifiedCount > 0 ? " · \(verifiedCount) ⭐ verified" : ""))
@@ -659,6 +898,11 @@ struct ParentDashboardView: View {
 struct OverviewResponse: Decodable {
     let email: String?
     let unlocked: Bool?
+    // Weekly summary email (2026-12-06): the server's digest_opt_in
+    // for this parent. The backend has had it since Nov 17, but the
+    // app never read it — only the website dashboard showed the
+    // toggle. Snake-case converts to digestOptIn via the decoder.
+    let digestOptIn: Bool?
     let children: [OverviewChild]
 }
 

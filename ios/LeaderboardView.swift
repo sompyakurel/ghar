@@ -44,36 +44,77 @@ enum QuizStats {
 // Shaky Words practice deck reads this (most-missed first).
 // Local-only, like the website — it is not one of the synced tables.
 enum QuizMissed {
+    struct Entry: Codable, Equatable {
+        var misses: Int
+        var updatedAt: Double
+    }
+
     private static let key = "ghar.quiz.missed"
+    private static let metaKey = "ghar.quiz.missedMeta"
     private static let defaults = UserDefaults.standard
 
     static var all: [String: Int] {
         guard let data = defaults.data(forKey: key),
               let decoded = try? JSONDecoder().decode([String: Int].self, from: data)
         else { return [:] }
-        return decoded
+        return decoded.filter { $0.value > 0 }
     }
 
-    private static func save(_ m: [String: Int]) {
-        if let data = try? JSONEncoder().encode(m) {
+    /// Full per-word shaky state including timestamps and zero-miss tombstones
+    /// for bidirectional sync between website and iOS app.
+    static var entries: [String: Entry] {
+        var map: [String: Entry] = {
+            guard let data = defaults.data(forKey: metaKey),
+                  let decoded = try? JSONDecoder().decode([String: Entry].self, from: data)
+            else { return [:] }
+            return decoded
+        }()
+        // Migrate any legacy `ghar.quiz.missed` entries that predate timestamps.
+        for (id, count) in all where map[id] == nil {
+            map[id] = Entry(misses: count, updatedAt: 1)
+        }
+        return map
+    }
+
+    private static func saveEntries(_ map: [String: Entry]) {
+        if let metaData = try? JSONEncoder().encode(map) {
+            defaults.set(metaData, forKey: metaKey)
+        }
+        let active = map.compactMapValues { $0.misses > 0 ? $0.misses : nil }
+        if let data = try? JSONEncoder().encode(active) {
             defaults.set(data, forKey: key)
         }
     }
 
+    /// Replace local shaky-word state with the server-merged map.
+    static func applyMerged(_ merged: [String: Entry]) {
+        saveEntries(merged)
+    }
+
     /// A card solved after a wrong try — one more miss for this word.
     static func noteMiss(_ id: String) {
-        var m = all
-        m[id, default: 0] += 1
-        save(m)
+        var map = entries
+        let cur = map[id]?.misses ?? 0
+        map[id] = Entry(misses: cur + 1, updatedAt: Date().timeIntervalSince1970)
+        saveEntries(map)
     }
 
     /// A clean first-try solve — one miss paid back off. At zero the
-    /// word leaves the shaky list.
+    /// word leaves the shaky list (stored as a 0-miss tombstone for sync).
     static func noteMastered(_ id: String) {
-        var m = all
-        guard let count = m[id] else { return }
-        if count <= 1 { m.removeValue(forKey: id) } else { m[id] = count - 1 }
-        save(m)
+        var map = entries
+        guard let cur = map[id], cur.misses > 0 else { return }
+        map[id] = Entry(misses: max(cur.misses - 1, 0), updatedAt: Date().timeIntervalSince1970)
+        saveEntries(map)
+    }
+
+    /// Removes a word completely from the shaky list once proven clean
+    /// inside Shaky Words mastery practice.
+    static func clear(_ id: String) {
+        var map = entries
+        guard let cur = map[id], cur.misses > 0 else { return }
+        map[id] = Entry(misses: 0, updatedAt: Date().timeIntervalSince1970)
+        saveEntries(map)
     }
 }
 
@@ -167,10 +208,37 @@ private struct ReactionResponse: Decodable {
 }
 
 private struct GroupResponse: Decodable { let code: String; let name: String? }
-private struct RankingsResponse: Decodable {
+/// NOTE: intentionally NOT private. fetchRankings is an internal
+/// function and returns this type — a private return type makes the
+/// compiler demand the function be fileprivate (Xcode error,
+/// 2026-12-06). Internal here is fine; it's only used in this file.
+struct RankingsResponse: Decodable {
     let code: String
     let name: String?
     let players: [LeaderboardPlayer]
+    /// Kick feature (2026-12-05): the group leader's nickname, the
+    /// co-leaders' nicknames, and whether the caller is the owner /
+    /// a co-leader / kicked. All optional — older servers don't send
+    /// them and the board just shows no badges.
+    let ownerNickname: String?
+    let adminNicknames: [String]?
+    let isOwner: Bool?
+    let isAdmin: Bool?
+    let kicked: Bool?
+    /// Claim (2026-12-05): false when the group has no owner yet
+    /// (created from the app before the owner was recorded) — the
+    /// board shows a Claim ownership button then.
+    let hasOwner: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case code, name, players
+        case ownerNickname = "owner_nickname"
+        case hasOwner = "has_owner"
+        case adminNicknames = "admin_nicknames"
+        case isOwner = "is_owner"
+        case isAdmin = "is_admin"
+        case kicked
+    }
 }
 
 enum LeaderboardAPI {
@@ -180,20 +248,58 @@ enum LeaderboardAPI {
         var req = URLRequest(url: URL(string: base + "/leaderboard/group")!)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["name": name])
+        // Signed in: send the token so the server records this parent
+        // as the group's owner (kick feature, 2026-12-05). Without it
+        // the group is ownerless and nobody can kick or promote.
+        if let token = KeychainStore.loadSessionToken() {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        // Crown fix (2026-12-06): send the active learner's id so the
+        // server records WHICH child created the group. The owner is a
+        // parent, but a parent can have several children in one group —
+        // without the creator child, the crown resolved from the first
+        // scores row with that parent_id and landed on a sibling (baht)
+        // instead of the creator.
+        var body: [String: Any] = ["name": name]
+        if let childId = UserDefaults.standard.string(forKey: "ghar.account.childId"), !childId.isEmpty {
+            body["child_id"] = childId
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         let (data, _) = try await URLSession.shared.data(for: req)
         let resp = try JSONDecoder().decode(GroupResponse.self, from: data)
         return (resp.code, resp.name)
     }
 
+    /// Percent-encode a single path segment (group code) so spaces,
+    /// emojis, or `#`/`%`/`/` never produce a nil URL or crash.
+    private static func encodedPathSegment(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !trimmed.isEmpty else { return nil }
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#%")
+        return trimmed.addingPercentEncoding(withAllowedCharacters: allowed)
+    }
+
+    private static func encodedQueryValue(_ raw: String) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=+#")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
     static func joinCheck(code: String) async throws -> Bool {
-        let url = URL(string: base + "/leaderboard/\(code.uppercased())")!
+        guard let seg = encodedPathSegment(code),
+              let url = URL(string: base + "/leaderboard/\(seg)") else {
+            return false
+        }
         let (_, resp) = try await URLSession.shared.data(from: url)
         return (resp as? HTTPURLResponse)?.statusCode == 200
     }
 
-    static func fetchRankings(code: String) async throws -> (players: [LeaderboardPlayer], name: String?) {
-        let url = URL(string: base + "/leaderboard/\(code.uppercased())")!
+    static func fetchRankings(code: String) async throws -> RankingsResponse {
+        guard let seg = encodedPathSegment(code),
+              let url = URL(string: base + "/leaderboard/\(seg)") else {
+            throw URLError(.badURL)
+        }
         var req = URLRequest(url: url)
         // Signed in: the server hides nicknames this parent blocked.
         // Anonymous readers see the whole board.
@@ -204,15 +310,16 @@ enum LeaderboardAPI {
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
             throw URLError(.badServerResponse)
         }
-        let decoded = try JSONDecoder().decode(RankingsResponse.self, from: data)
-        return (decoded.players, decoded.name)
+        return try JSONDecoder().decode(RankingsResponse.self, from: data)
     }
 
     static func submitScore(groupCode: String, nickname: String) async {
         let d = UserDefaults.standard
         let completed: Set<String> =
-            (try? JSONDecoder().decode(Set<String>.self,
-                from: d.data(forKey: "ghar.missions.completed") ?? Data())) ?? []
+            ((try? JSONDecoder().decode(Set<String>.self,
+                from: d.data(forKey: "ghar.missions.completed") ?? Data())) ?? [])
+            .union((try? JSONDecoder().decode(Set<String>.self,
+                from: d.data(forKey: "ghar.missions.verified") ?? Data())) ?? [])
         let body: [String: Any] = [
             "group_code": groupCode,
             "nickname": nickname,
@@ -220,7 +327,7 @@ enum LeaderboardAPI {
             "quiz_streak_best": QuizStats.streakBest,
             "quiz_correct_total": QuizStats.correctTotal,
             "missions_done": completed.count,
-            "day_streak": d.integer(forKey: "ghar.streak.count"),
+            "day_streak": Streak.activeCount,
         ]
         var req = URLRequest(url: URL(string: base + "/leaderboard/score")!)
         req.httpMethod = "POST"
@@ -239,10 +346,17 @@ enum LeaderboardAPI {
     }
 
     static func deleteScore(groupCode: String, nickname: String) async throws {
-        var components = URLComponents(string: base + "/leaderboard/\(groupCode.uppercased())/score")!
+        guard let seg = encodedPathSegment(groupCode),
+              var components = URLComponents(string: base + "/leaderboard/\(seg)/score") else {
+            throw URLError(.badURL)
+        }
         components.queryItems = [URLQueryItem(name: "nickname", value: nickname)]
-        var req = URLRequest(url: components.url!)
+        guard let url = components.url else { throw URLError(.badURL) }
+        var req = URLRequest(url: url)
         req.httpMethod = "DELETE"
+        if let token = KeychainStore.loadSessionToken() {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         let (_, resp) = try await URLSession.shared.data(for: req)
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
             throw URLError(.badServerResponse)
@@ -252,18 +366,60 @@ enum LeaderboardAPI {
     /// Block a nickname in this group (parent session required). The
     /// server hides that player's row for this parent on every device.
     static func blockNickname(groupCode: String, nickname: String) async throws {
+        guard let seg = encodedPathSegment(groupCode) else { throw URLError(.badURL) }
         let body = try JSONSerialization.data(withJSONObject: ["nickname": nickname])
         _ = try await AuthService.shared.authorizedData(
-            path: "/leaderboard/\(groupCode.uppercased())/block",
+            path: "/leaderboard/\(seg)/block",
             method: "POST", jsonBody: body)
     }
 
     /// Undo a block (parent session required).
     static func unblockNickname(groupCode: String, nickname: String) async throws {
-        let encoded = nickname.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? nickname
+        guard let seg = encodedPathSegment(groupCode) else { throw URLError(.badURL) }
+        let encoded = encodedQueryValue(nickname)
         _ = try await AuthService.shared.authorizedData(
-            path: "/leaderboard/\(groupCode.uppercased())/block?nickname=\(encoded)",
+            path: "/leaderboard/\(seg)/block?nickname=\(encoded)",
             method: "DELETE", jsonBody: nil)
+    }
+
+    /// Kick a member out of the group (group leader / co-leader only).
+    /// The server deletes their scores and blocks them rejoining.
+    static func kickMember(groupCode: String, nickname: String) async throws {
+        guard let seg = encodedPathSegment(groupCode) else { throw URLError(.badURL) }
+        let encoded = encodedQueryValue(nickname)
+        _ = try await AuthService.shared.authorizedData(
+            path: "/leaderboard/\(seg)/member?nickname=\(encoded)",
+            method: "DELETE", jsonBody: nil)
+    }
+
+    /// Make a member a co-leader (group leader only).
+    static func promoteAdmin(groupCode: String, nickname: String) async throws {
+        guard let seg = encodedPathSegment(groupCode) else { throw URLError(.badURL) }
+        let body = try JSONSerialization.data(withJSONObject: ["nickname": nickname])
+        _ = try await AuthService.shared.authorizedData(
+            path: "/leaderboard/\(seg)/admins",
+            method: "POST", jsonBody: body)
+    }
+
+    /// Remove a co-leader (group leader only). They stay in the group
+    /// as a regular member — this only strips the role.
+    static func demoteAdmin(groupCode: String, nickname: String) async throws {
+        guard let seg = encodedPathSegment(groupCode) else { throw URLError(.badURL) }
+        let encoded = encodedQueryValue(nickname)
+        _ = try await AuthService.shared.authorizedData(
+            path: "/leaderboard/\(seg)/admins?nickname=\(encoded)",
+            method: "DELETE", jsonBody: nil)
+    }
+
+    /// Claim ownership of an ownerless group (2026-12-05). Only a
+    /// member may claim, and only while the group has no leader —
+    /// first come, first served. For groups created from the app
+    /// before the owner was recorded (Bhatmas, TIGER-44).
+    static func claimOwnership(groupCode: String) async throws {
+        guard let seg = encodedPathSegment(groupCode) else { throw URLError(.badURL) }
+        _ = try await AuthService.shared.authorizedData(
+            path: "/leaderboard/\(seg)/claim",
+            method: "POST", jsonBody: nil)
     }
 
     /// Send a reaction sticker to a board-mate (Phase 5.1, parent
@@ -378,6 +534,18 @@ struct LeaderboardView: View {
     @State private var gamesExpanded = false
 
     @State private var players: [LeaderboardPlayer] = []
+    /// Kick feature (2026-12-05): the group leader's nickname, the
+    /// co-leaders' nicknames, and whether this parent is the owner /
+    /// a co-leader. Drives the badges and the kick/promote menu.
+    @State private var ownerNickname: String? = nil
+    @State private var adminNicknames: [String] = []
+    @State private var isOwner = false
+    @State private var isAdmin = false
+    /// Claim (2026-12-05): false while the group has no leader yet.
+    @State private var hasOwner = true
+    @State private var showingClaimConfirm = false
+    @State private var showingKickedAlert = false
+    @State private var kickError: String? = nil
     @State private var selectedBoard = 0
     @State private var loading = false
     @State private var error: String?
@@ -407,6 +575,7 @@ struct LeaderboardView: View {
     @State private var blockedNicknames: Set<String> = []
     @State private var reportedNicknames: Set<String> = []
     @State private var reportingPlayer: LeaderboardPlayer?
+    @State private var pendingReportPlayer: LeaderboardPlayer?
     @State private var reportReason = ""
     @State private var showingMailComposer = false
     @State private var reportMailSubject = ""
@@ -628,7 +797,9 @@ struct LeaderboardView: View {
                 return
             }
             // Nickname must be unique in the group — no silent overwrites.
-            let (players, fetchedName) = try await LeaderboardAPI.fetchRankings(code: code)
+            let resp = try await LeaderboardAPI.fetchRankings(code: code)
+            let players = resp.players
+            let fetchedName = resp.name
             if players.contains(where: { $0.nickname.lowercased() == confirmedName.lowercased() }) {
                 joinError = "\"\(confirmedName)\" is already taken in this group — pick another nickname."
                 setupStep = 1
@@ -798,12 +969,12 @@ struct LeaderboardView: View {
 
             // Friend games: challenge a group-mate to chess, Bagh-Chal
             // or a duel. The hub lives here, on the leaderboard page,
-            // like the website's friends.js renderHub. The link is
-            // programmatic (isActive) so a tapped duel notification
-            // can push the hub from anywhere, not only when the parent
-            // taps this row by hand.
-            NavigationLink(isActive: $showFriendGames) {
-                FriendGamesView(pack: pack)
+            // like the website's friends.js renderHub. Driven via
+            // navigationDestination(isPresented:) so a tapped duel
+            // notification can push the hub from anywhere, not only
+            // when the parent taps this row by hand.
+            Button {
+                showFriendGames = true
             } label: {
                 HStack {
                     Text("🎮 Play with friends")
@@ -821,6 +992,9 @@ struct LeaderboardView: View {
             }
             .buttonStyle(.plain)
             .padding(.horizontal)
+            .navigationDestination(isPresented: $showFriendGames) {
+                FriendGamesView(pack: pack)
+            }
 
             // Games: solo + local 2-player, all seven in one
             // collapsible section. Duels stay in Play with friends.
@@ -852,6 +1026,15 @@ struct LeaderboardView: View {
                         HStack {
                             Text(medal(for: index)).font(.title2)
                             Text(player.nickname).font(.headline)
+                            // Kick feature (2026-12-05): crown for the
+                            // group leader, shield for co-leaders.
+                            if isGroupOwner(player) {
+                                Text("👑").font(.caption)
+                                    .accessibilityLabel("Group leader")
+                            } else if isCoLeader(player) {
+                                Text("🛡️").font(.caption)
+                                    .accessibilityLabel("Co-leader")
+                            }
                             if player.nickname == nickname {
                                 Text("you")
                                     .font(.caption).bold()
@@ -896,24 +1079,36 @@ struct LeaderboardView: View {
                             .font(.caption)
                             .buttonStyle(.bordered)
                             if reactingTo == player.nickname {
-                                // Sticker picker (2026-12-03, fixed):
-                                // the old single-row HStack of five small
-                                // buttons overflowed the row width, so
-                                // taps landed on the wrong sticker —
-                                // everything registered as बबाल! (the
-                                // first/leftmost one). Now a wrapping grid
-                                // with big, well-separated buttons, and the
-                                // sticker is resolved by INDEX at tap time
-                                // (STICKERS[i]), never a captured loop
-                                // value, so the tapped sticker is the one
-                                // that sends. Matches the website, which
-                                // never had this problem.
+                                // Sticker picker (2026-12-03, fixed;
+                                // 2026-12-06 hardened): the old single-row
+                                // HStack of five small buttons overflowed
+                                // the row width, so taps landed on the
+                                // wrong sticker — everything registered as
+                                // बबाल! (the first/leftmost one). Now a
+                                // wrapping grid with big, well-separated
+                                // buttons. The grid iterates the sticker
+                                // STRINGS directly (not indices), so each
+                                // button captures its own sticker — no
+                                // index to mix up. Matches the website,
+                                // which never had this problem.
                                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 10)], spacing: 10) {
-                                    ForEach(STICKERS.indices, id: \.self) { i in
-                                        Button(STICKERS[i]) {
+                                    ForEach(STICKERS, id: \.self) { sticker in
+                                        Button(sticker) {
                                             reactingTo = nil
-                                            Task { await sendSticker(to: player, sticker: STICKERS[i]) }
+                                            Task { await sendSticker(to: player, sticker: sticker) }
                                         }
+                                        // borderless (2026-12-06, the real
+                                        // reaction bug): inside a List row,
+                                        // the default button style let ONE
+                                        // tap fire ALL five sticker buttons
+                                        // — the console showed all five
+                                        // sendSticker calls, and the
+                                        // single-shot guard let only the
+                                        // first (बबाल!) through. Borderless
+                                        // makes each button take its own
+                                        // tap, so only the tapped sticker
+                                        // sends.
+                                        .buttonStyle(.borderless)
                                         .font(.title3)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 10)
@@ -941,9 +1136,30 @@ struct LeaderboardView: View {
                     // Your own row has no menu (you can't report you).
                     .contextMenu {
                         if player.nickname != nickname {
+                            // Leader tools (kick feature, 2026-12-05):
+                            // only the group leader or a co-leader can
+                            // kick, and only the leader can promote or
+                            // demote co-leaders. canKick enforces the
+                            // rest (never the leader, never another
+                            // co-leader unless you're the owner).
+                            if canKick(player) {
+                                Button("Kick from group", role: .destructive) {
+                                    Task { await kickPlayer(player) }
+                                }
+                            }
+                            if isOwner && !isGroupOwner(player) && !isCoLeader(player) {
+                                Button("Make co-leader") {
+                                    Task { await promotePlayer(player) }
+                                }
+                            }
+                            if isOwner && isCoLeader(player) {
+                                Button("Remove co-leader", role: .destructive) {
+                                    Task { await demotePlayer(player) }
+                                }
+                            }
                             Button("Report") {
                                 reportReason = ""
-                                reportingPlayer = player
+                                pendingReportPlayer = player
                             }
                             Button("Block", role: .destructive) {
                                 Task { await blockPlayer(player) }
@@ -952,6 +1168,31 @@ struct LeaderboardView: View {
                     }
                 }
                 .listStyle(.plain)
+            }
+
+            // Kick / promote errors (kick feature, 2026-12-05) —
+            // shown under the board so a failed removal is visible
+            // instead of silently doing nothing.
+            if let kickError {
+                Text(kickError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .padding(.horizontal)
+            }
+
+            // Claim ownership (2026-12-05): this group was created
+            // before the owner was recorded, so it has no leader yet.
+            // Only shows while ownerless; claiming makes you the
+            // leader (crown, kick + co-leader powers).
+            if !hasOwner {
+                HStack {
+                    Text("This group has no leader yet.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Claim ownership") { showingClaimConfirm = true }
+                        .font(.caption)
+                }
+                .padding(.horizontal)
             }
 
             // Group code footer with leave + delete-scores buttons
@@ -1004,6 +1245,25 @@ struct LeaderboardView: View {
                 Button("Cancel", role: .cancel) { }
             } message: {
                 Text("This removes your scores from the group forever and leaves the group. This can't be undone.")
+            }
+            // Kicked (kick feature, 2026-12-05): the leader or a
+            // co-leader removed this player — the identity is already
+            // cleared, so this just explains why the board is gone.
+            .alert("You've been removed from this group", isPresented: $showingKickedAlert) {
+                Button("OK", role: .cancel) { }
+            } message: {
+                Text("The group leader or a co-leader removed you. You can join a different group with a new code.")
+            }
+            // Claim ownership (2026-12-05): confirm first — it makes
+            // you the leader, with kick + co-leader powers, and only
+            // the first member to claim gets it.
+            .confirmationDialog("Claim ownership of this group?", isPresented: $showingClaimConfirm, titleVisibility: .visible) {
+                Button("Claim ownership") {
+                    Task { await claimOwnership() }
+                }
+                Button("Cancel", role: .cancel) { }
+            } message: {
+                Text("You'll become the group leader and can remove members and make co-leaders. Only do this if you created the group.")
             }
             // Same rule as the dialogs above: the sheet attaches to
             // the HStack, not after the `if let` below.
@@ -1071,6 +1331,13 @@ struct LeaderboardView: View {
         }
         .refreshable { await refresh() }
         // Report sheet (reason + send) for one player at a time.
+        .sheet(item: $pendingReportPlayer) { player in
+            ParentalGateView {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    reportingPlayer = player
+                }
+            }
+        }
         .sheet(item: $reportingPlayer) { player in
             reportSheet(for: player)
         }
@@ -1162,6 +1429,69 @@ struct LeaderboardView: View {
         saveHiddenSets()
         players.removeAll { $0.nickname == player.nickname }
         try? await LeaderboardAPI.blockNickname(groupCode: groupCode, nickname: player.nickname)
+    }
+
+    /// Kick feature (2026-12-05) — role helpers. The leader wears the
+    /// crown, co-leaders wear the shield.
+    private func isGroupOwner(_ player: LeaderboardPlayer) -> Bool {
+        ownerNickname != nil && player.nickname == ownerNickname
+    }
+
+    private func isCoLeader(_ player: LeaderboardPlayer) -> Bool {
+        adminNicknames.contains(player.nickname)
+    }
+
+    /// Who this parent may kick: the leader or a co-leader, anyone but
+    /// themselves, never the leader, and a co-leader never another
+    /// co-leader (only the owner may remove one).
+    private func canKick(_ player: LeaderboardPlayer) -> Bool {
+        guard player.nickname != nickname else { return false }
+        guard isOwner || isAdmin else { return false }
+        if isGroupOwner(player) { return false }
+        if isAdmin && !isOwner && isCoLeader(player) { return false }
+        return true
+    }
+
+    private func kickPlayer(_ player: LeaderboardPlayer) async {
+        do {
+            try await LeaderboardAPI.kickMember(groupCode: groupCode, nickname: player.nickname)
+            players.removeAll { $0.nickname == player.nickname }
+            kickError = nil
+        } catch {
+            kickError = (error as? AuthError)?.message ?? "Couldn't remove \(player.nickname). Check your connection and try again."
+        }
+    }
+
+    private func promotePlayer(_ player: LeaderboardPlayer) async {
+        do {
+            try await LeaderboardAPI.promoteAdmin(groupCode: groupCode, nickname: player.nickname)
+            if !adminNicknames.contains(player.nickname) { adminNicknames.append(player.nickname) }
+            kickError = nil
+        } catch {
+            kickError = (error as? AuthError)?.message ?? "Couldn't make \(player.nickname) a co-leader."
+        }
+    }
+
+    private func demotePlayer(_ player: LeaderboardPlayer) async {
+        do {
+            try await LeaderboardAPI.demoteAdmin(groupCode: groupCode, nickname: player.nickname)
+            adminNicknames.removeAll { $0 == player.nickname }
+            kickError = nil
+        } catch {
+            kickError = (error as? AuthError)?.message ?? "Couldn't remove \(player.nickname) as co-leader."
+        }
+    }
+
+    /// Claim ownership of this ownerless group (2026-12-05). Refresh
+    /// right after so the crown and the kick menu appear at once.
+    private func claimOwnership() async {
+        do {
+            try await LeaderboardAPI.claimOwnership(groupCode: groupCode)
+            kickError = nil
+            await refresh()
+        } catch {
+            kickError = (error as? AuthError)?.message ?? "Couldn't claim ownership. Check your connection and try again."
+        }
     }
 
     private func unblockPlayer(_ name: String) async {
@@ -1314,9 +1644,28 @@ struct LeaderboardView: View {
         for attempt in 0..<3 {
             if Task.isCancelled { return }
             do {
-                let (fetched, fetchedName) = try await LeaderboardAPI.fetchRankings(code: groupCode)
-                players = fetched
-                if let fetchedName, !fetchedName.isEmpty { groupName = fetchedName }
+                let resp = try await LeaderboardAPI.fetchRankings(code: groupCode)
+                players = resp.players
+                if let fetchedName = resp.name, !fetchedName.isEmpty { groupName = fetchedName }
+                ownerNickname = resp.ownerNickname
+                adminNicknames = resp.adminNicknames ?? []
+                isOwner = resp.isOwner ?? false
+                isAdmin = resp.isAdmin ?? false
+                // Older servers don't send has_owner — default true so
+                // the Claim button never shows against them.
+                hasOwner = resp.hasOwner ?? true
+                if resp.kicked == true {
+                    // We've been removed from this group (kick feature,
+                    // 2026-12-05): clear the local identity so the
+                    // setup screen shows, and tell the player why.
+                    LeaderboardAPI.deleteIdentity()
+                    groupCode = ""; nickname = ""; groupName = ""; players = []
+                    setupStep = 1; nameInput = ""; codeInput = ""; confirmedName = ""
+                    ownerNickname = nil; adminNicknames = []; isOwner = false; isAdmin = false
+                    loading = false
+                    showingKickedAlert = true
+                    return
+                }
                 saveCachedPlayers()
                 loading = false
                 return

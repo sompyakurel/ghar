@@ -225,6 +225,16 @@ final class SyncEngine: ObservableObject {
         var correctTotal: Int?
     }
 
+    private struct ServerShakyWords: Decodable {
+        struct Entry: Decodable {
+            let wordId: String
+            let misses: Int
+            let updatedAt: Double
+        }
+        var missed: [String: Int]?
+        var entries: [Entry]?
+    }
+
     private struct ProgressAccept: Decodable {
         let ok: Bool
         let xp: Int
@@ -299,6 +309,18 @@ final class SyncEngine: ObservableObject {
 
     private var localLifetime: Int { localSpendable + reconstructedSpent }
 
+    /// True when `newerDay` is exactly 1 Gregorian calendar day after `olderDay`.
+    private static func isNextCalendarDay(from olderDay: String, to newerDay: String) -> Bool {
+        guard olderDay.count == 10, newerDay.count == 10 else { return false }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        f.dateFormat = "yyyy-MM-dd"
+        guard let d1 = f.date(from: olderDay), let d2 = f.date(from: newerDay) else { return false }
+        return Calendar(identifier: .gregorian).dateComponents([.day], from: d1, to: d2).day == 1
+    }
+
     /// Eastern (America/New_York) calendar day, yyyy-MM-dd — the same
     /// day the server uses for streaks and the daily cap.
     private static func easternToday() -> String {
@@ -311,8 +333,16 @@ final class SyncEngine: ObservableObject {
     /// Word id -> deck id, from the bundled pack (the same file GharAPI
     /// reads). The server stores heard words per deck; the app stores
     /// one flat set, so the map is needed to push per deck.
+    private var cachedWordDeckMap: [String: String]?
+
     private func wordDeckMap() -> [String: String] {
-        guard let url = Bundle.main.url(forResource: "nepal-v1", withExtension: "json", subdirectory: "Content/packs"),
+        if let cached = cachedWordDeckMap { return cached }
+        // BundleContent.sh copies nepal-v1.json to Content/packs/nepal-v1
+        // with NO extension (mirroring /packs/nepal-v1). Try nil first,
+        // falling back to .json in case a dev bundle includes the extension.
+        let url = Bundle.main.url(forResource: "nepal-v1", withExtension: nil, subdirectory: "Content/packs")
+            ?? Bundle.main.url(forResource: "nepal-v1", withExtension: "json", subdirectory: "Content/packs")
+        guard let url,
               let data = try? Data(contentsOf: url),
               let pack = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let decks = pack["decks"] as? [[String: Any]] else { return [:] }
@@ -324,6 +354,7 @@ final class SyncEngine: ObservableObject {
                 if let wordId = word["id"] as? String { map[wordId] = deckId }
             }
         }
+        cachedWordDeckMap = map
         return map
     }
 
@@ -370,30 +401,69 @@ final class SyncEngine: ObservableObject {
         _ = try await post(path, body: body)
     }
 
-    /// Record a spend at purchase time (audit R1). The shop, feed and
-    /// teach paths used to deduct XP only locally — the only /spend
-    /// was the first-sign-in migration carry-over, whose gate never
-    /// fires when no new lifetime XP was earned, so the next sync
-    /// raised the balance back up (the item stayed owned). Calling
-    /// /spend here, with a per-purchase idempotency key, makes the
-    /// deduction stick. No-op when not signed in (guest kids have
-    /// no server balance). Fire-and-forget: the local deduction
-    /// stands, and the next sync's carry-over reconciles any
-    /// missed call.
+    private struct PendingSpend: Codable {
+        let childId: String
+        let amount: Int
+        let reason: String
+        let key: String
+    }
+
+    private static let pendingSpendsKey = "ghar.sync.pendingSpends"
+
+    private func loadPendingSpends() -> [PendingSpend] {
+        guard let data = defaults.data(forKey: Self.pendingSpendsKey),
+              let items = try? JSONDecoder().decode([PendingSpend].self, from: data) else { return [] }
+        return items
+    }
+
+    private func savePendingSpends(_ items: [PendingSpend]) {
+        if items.isEmpty {
+            defaults.removeObject(forKey: Self.pendingSpendsKey)
+        } else if let data = try? JSONEncoder().encode(items) {
+            defaults.set(data, forKey: Self.pendingSpendsKey)
+        }
+    }
+
+    private func flushPendingSpends(for childId: String) async {
+        var queue = loadPendingSpends()
+        guard queue.contains(where: { $0.childId == childId }) else { return }
+        var remaining: [PendingSpend] = []
+        for item in queue {
+            guard item.childId == childId else {
+                remaining.append(item)
+                continue
+            }
+            do {
+                let data = try await post("/accounts/children/\(item.childId)/spend", body: [
+                    "amount": item.amount, "reason": item.reason, "key": item.key,
+                ])
+                _ = try decoder.decode(SpendAccept.self, from: data)
+            } catch {
+                remaining.append(item)
+            }
+        }
+        queue = remaining
+        savePendingSpends(queue)
+    }
+
+    /// Record a spend at purchase time (audit R1). Uses a durable outbox
+    /// so offline/failed spends flush to `/spend` before pulling `/progress`
+    /// on the next sync (preventing silent refunds).
     func spend(amount: Int, reason: String) async {
         guard amount > 0 else { return }
         guard AuthService.shared.isSignedIn else { return }
         guard let childId = defaults.string(forKey: "ghar.account.childId"),
               !childId.isEmpty else { return }
+        let key = "spend-\(childId)-\(UUID().uuidString)"
         do {
             let data = try await post("/accounts/children/\(childId)/spend", body: [
-                "amount": amount, "reason": reason,
-                "key": "spend-\(childId)-\(UUID().uuidString)",
+                "amount": amount, "reason": reason, "key": key,
             ])
             _ = try decoder.decode(SpendAccept.self, from: data)
         } catch {
-            // Fire-and-forget: the local deduction stands, and the
-            // next sync re-pushes the difference via carry-over.
+            var queue = loadPendingSpends()
+            queue.append(PendingSpend(childId: childId, amount: amount, reason: reason, key: key))
+            savePendingSpends(queue)
         }
     }
 
@@ -417,19 +487,35 @@ final class SyncEngine: ObservableObject {
 
     // MARK: - Entry points
 
+    /// Serializes all sync & learner-switch operations in FIFO order so
+    /// a background/launch sync can never race with `switchToChild` and
+    /// write Child A's merged state under Child B's active `childId`.
+    private var operationChain: Task<Void, Never>?
+
+    private func enqueue(_ work: @escaping @MainActor () async -> Void) async {
+        let previous = operationChain
+        let task = Task { @MainActor in
+            await previous?.value
+            await work()
+        }
+        operationChain = task
+        await task.value
+    }
+
     /// First sign-in merge for one child. Pulls the server record,
     /// max-merges it with the local record (nothing decreases), writes
     /// the merged values locally, then pushes them back up. Runs once
     /// per child; later syncs are incremental.
     func mergeOnSignIn(childId: String) async {
+        await enqueue { [self] in
+            await performMergeOnSignIn(childId: childId)
+        }
+    }
+
+    private func performMergeOnSignIn(childId: String) async {
         guard AuthService.shared.isSignedIn else { return }
-        // Re-entrancy guard (Gemini audit follow-up): the launch .task
-        // and the scenePhase .onChange can both fire at once, and two
-        // concurrent merge() runs would interleave their reads and
-        // writes. The loser returns now; the next sync retries.
-        guard !isSyncing else { return }
         guard !defaults.bool(forKey: "ghar.sync.merged.\(childId)") else {
-            await syncNow(childId: childId)
+            await performSyncNow(childId: childId)
             return
         }
         isSyncing = true
@@ -448,21 +534,17 @@ final class SyncEngine: ObservableObject {
     /// learner out first (best effort, so nothing they earned in this
     /// session is lost), wipes the local progress keys, then runs the
     /// first-sign-in merge for the incoming learner.
-    ///
-    /// Switching WITHOUT the wipe is what used to pour Child A's XP
-    /// and heard words into Child B: the merge max-merges whatever
-    /// sits in UserDefaults into the new child's server record
-    /// (Gemini audit #1). The wipe is the fix — the server already
-    /// holds the outgoing learner's progress, so nothing is lost.
     func switchToChild(childId: String, name: String) async {
-        let current = defaults.string(forKey: "ghar.account.childId") ?? ""
-        if current != childId && !current.isEmpty {
-            await syncNow(childId: current)
-            wipeLocalProgress()
+        await enqueue { [self] in
+            let current = defaults.string(forKey: "ghar.account.childId") ?? ""
+            if current != childId && !current.isEmpty {
+                await performSyncNow(childId: current)
+                wipeLocalProgress()
+            }
+            defaults.set(childId, forKey: "ghar.account.childId")
+            defaults.set(name, forKey: "ghar.account.childName")
+            await performMergeOnSignIn(childId: childId)
         }
-        defaults.set(childId, forKey: "ghar.account.childId")
-        defaults.set(name, forKey: "ghar.account.childName")
-        await mergeOnSignIn(childId: childId)
     }
 
     /// Wipe this device's progress. Every "ghar." key goes, EXCEPT the
@@ -476,11 +558,24 @@ final class SyncEngine: ObservableObject {
     /// clears them separately via PushManager.resetForSignOut().
     /// Used on learner switch and sign-out (the server holds the
     /// progress, so it comes back).
+    private static let preservedDeviceKeys: Set<String> = [
+        "ghar.premium.unlocked",
+        "ghar.welcome.played",
+        "ghar.myghar.toured",
+        "ghar.lessonTour.done",
+        "ghar.househunt.parentApproved",
+        "ghar.househunt.freeScansDate",
+        "ghar.househunt.freeScansUsed",
+    ]
+
     func wipeLocalProgress() {
         for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("ghar.") {
-            if key != "ghar.premium.unlocked" && !key.hasPrefix("ghar.push.") {
+            if !Self.preservedDeviceKeys.contains(key) && !key.hasPrefix("ghar.push.") {
                 defaults.removeObject(forKey: key)
             }
+        }
+        DispatchQueue.main.async {
+            DeckProgress.resetSessionState()
         }
     }
 
@@ -488,10 +583,13 @@ final class SyncEngine: ObservableObject {
     /// push the diffs. Safe to call often; a failed run keeps the local
     /// copy and retries next time.
     func syncNow(childId: String? = nil) async {
+        await enqueue { [self] in
+            await performSyncNow(childId: childId)
+        }
+    }
+
+    private func performSyncNow(childId: String? = nil) async {
         guard AuthService.shared.isSignedIn else { return }
-        // Re-entrancy guard (Gemini audit follow-up): same as
-        // mergeOnSignIn — two concurrent merge() runs interleave.
-        guard !isSyncing else { return }
         let id = childId ?? defaults.string(forKey: "ghar.account.childId") ?? ""
         guard !id.isEmpty else { return }
         isSyncing = true
@@ -511,32 +609,42 @@ final class SyncEngine: ObservableObject {
     /// pull failure (nothing is written); push failures are swallowed
     /// per-domain so one bad call cannot block the rest.
     private func merge(childId: String) async throws {
-        // --- Pull (all-or-nothing: a failed pull writes nothing) ---
-        let serverProgress: ServerProgress = try await get("/accounts/children/\(childId)/progress", as: ServerProgress.self)
-        let serverMissions: [String: String] = try await getDict("/accounts/children/\(childId)/missions")
-        let serverShop: [String] = try await getStringList("/accounts/children/\(childId)/shop")
-        let serverStreak: ServerStreak = try await get("/accounts/children/\(childId)/streak", as: ServerStreak.self)
-        let serverWriting: ServerWriting = try await get("/accounts/children/\(childId)/writing", as: ServerWriting.self)
-        let serverSuga: ServerSuga = try await get("/accounts/children/\(childId)/suga", as: ServerSuga.self)
-        let serverMyGhar: ServerMyGhar = try await get("/accounts/children/\(childId)/myghar", as: ServerMyGhar.self)
-        let serverMyName: ServerMyName = try await get("/accounts/children/\(childId)/myname", as: ServerMyName.self)
-        let serverRewards: [String] = try await getStringList("/accounts/children/\(childId)/deck-rewards")
-        let serverIdentity: ServerLeaderboardIdentity = try await get("/accounts/children/\(childId)/leaderboard-identity", as: ServerLeaderboardIdentity.self)
-        let serverMap: ServerMap = try await get("/accounts/children/\(childId)/map", as: ServerMap.self)
-        // Solo-game daily caps (audit #7): best-effort — a games failure
-        // must not block the rest of the sync; the local caps stand and
-        // the next sync retries.
-        let serverGames: ServerGames? = try? await get("/accounts/children/\(childId)/games", as: ServerGames.self)
-        // Quiz stats (Gemini audit #3): best streak + total correct.
-        // Best-effort like the caps — the local counters stand and
-        // the next sync retries.
-        let serverQuizStats: ServerQuizStats? = try? await get("/accounts/children/\(childId)/quiz-stats", as: ServerQuizStats.self)
-        // Mystery-box treasures (Gemini audit follow-up): the web keeps
-        // them in /mystery, and the app never pulled it — so a treasure
-        // earned in a web Mystery Box never showed on iOS. Best-effort
-        // like the caps — the local owned set stands and the next sync
-        // retries.
-        let serverMystery: [String] = (try? await getStringList("/accounts/children/\(childId)/mystery")) ?? []
+        // Flush any queued offline spends before pulling /progress so
+        // the server's spendable balance reflects them first.
+        await flushPendingSpends(for: childId)
+        // --- Pull in parallel via async let (5-10x faster than sequential GETs;
+        // all-or-nothing for required domains, best-effort for optional domains) ---
+        async let pProgress: ServerProgress = get("/accounts/children/\(childId)/progress", as: ServerProgress.self)
+        async let pMissions: [String: String] = getDict("/accounts/children/\(childId)/missions")
+        async let pShop: [String] = getStringList("/accounts/children/\(childId)/shop")
+        async let pStreak: ServerStreak = get("/accounts/children/\(childId)/streak", as: ServerStreak.self)
+        async let pWriting: ServerWriting = get("/accounts/children/\(childId)/writing", as: ServerWriting.self)
+        async let pSuga: ServerSuga = get("/accounts/children/\(childId)/suga", as: ServerSuga.self)
+        async let pMyGhar: ServerMyGhar = get("/accounts/children/\(childId)/myghar", as: ServerMyGhar.self)
+        async let pMyName: ServerMyName = get("/accounts/children/\(childId)/myname", as: ServerMyName.self)
+        async let pRewards: [String] = getStringList("/accounts/children/\(childId)/deck-rewards")
+        async let pIdentity: ServerLeaderboardIdentity = get("/accounts/children/\(childId)/leaderboard-identity", as: ServerLeaderboardIdentity.self)
+        async let pMap: ServerMap = get("/accounts/children/\(childId)/map", as: ServerMap.self)
+        async let pGames: ServerGames? = try? await get("/accounts/children/\(childId)/games", as: ServerGames.self)
+        async let pQuizStats: ServerQuizStats? = try? await get("/accounts/children/\(childId)/quiz-stats", as: ServerQuizStats.self)
+        async let pMystery: [String]? = try? await getStringList("/accounts/children/\(childId)/mystery")
+        async let pShaky: ServerShakyWords? = try? await get("/accounts/children/\(childId)/shaky-words", as: ServerShakyWords.self)
+
+        let serverProgress = try await pProgress
+        let serverMissions = try await pMissions
+        let serverShop = try await pShop
+        let serverStreak = try await pStreak
+        let serverWriting = try await pWriting
+        let serverSuga = try await pSuga
+        let serverMyGhar = try await pMyGhar
+        let serverMyName = try await pMyName
+        let serverRewards = try await pRewards
+        let serverIdentity = try await pIdentity
+        let serverMap = try await pMap
+        let serverGames = await pGames
+        let serverQuizStats = await pQuizStats
+        let serverMystery = await pMystery ?? []
+        let serverShaky = await pShaky
 
         // --- Merge: XP (the heart of it) ---
         let mergedLifetime = max(localLifetime, serverProgress.xp ?? 0)
@@ -588,7 +696,7 @@ final class SyncEngine: ObservableObject {
             defaults.set(orderData, forKey: "ghar.shop.order")
         }
 
-        // --- Merge: streak (latest last_day wins; tie -> higher count) ---
+        // --- Merge: streak (merge count/lastDay, dailyDone, and dailyQuiz independently) ---
         let localStreak = (
             count: defaults.integer(forKey: "ghar.streak.count"),
             lastDay: defaults.string(forKey: "ghar.streak.lastDay") ?? "",
@@ -596,12 +704,54 @@ final class SyncEngine: ObservableObject {
             dailyQuizDate: defaults.string(forKey: "ghar.daily.quizDate") ?? "",
             dailyQuizCount: defaults.integer(forKey: "ghar.daily.quizCount")
         )
-        let serverWinsStreak = (serverStreak.lastDay ?? "") > localStreak.lastDay
-            || ((serverStreak.lastDay ?? "") == localStreak.lastDay && (serverStreak.count ?? 0) > localStreak.count)
-        let mergedStreak = serverWinsStreak
-            ? (count: serverStreak.count ?? 0, lastDay: serverStreak.lastDay ?? "", dailyDone: serverStreak.dailyDone ?? "",
-               dailyQuizDate: serverStreak.dailyQuizDate ?? "", dailyQuizCount: serverStreak.dailyQuizCount ?? 0)
-            : localStreak
+        let serverLastDay = serverStreak.lastDay ?? ""
+        let serverCount = serverStreak.count ?? 0
+        // Consecutive-day merge: if one device recorded TODAY (e.g. count=1)
+        // before pulling YESTERDAY's streak (e.g. count=2) from the server,
+        // continue the streak to max(newer, older + 1) instead of wiping it to 1!
+        let mergedStreakCount: Int
+        let mergedStreakLastDay: String
+        if serverLastDay > localStreak.lastDay {
+            mergedStreakLastDay = serverLastDay
+            if Self.isNextCalendarDay(from: localStreak.lastDay, to: serverLastDay), localStreak.count > 0 {
+                mergedStreakCount = max(serverCount, localStreak.count + 1)
+            } else {
+                mergedStreakCount = serverCount
+            }
+        } else if localStreak.lastDay > serverLastDay {
+            mergedStreakLastDay = localStreak.lastDay
+            if Self.isNextCalendarDay(from: serverLastDay, to: localStreak.lastDay), serverCount > 0 {
+                mergedStreakCount = max(localStreak.count, serverCount + 1)
+            } else {
+                mergedStreakCount = localStreak.count
+            }
+        } else {
+            mergedStreakLastDay = localStreak.lastDay
+            mergedStreakCount = max(localStreak.count, serverCount)
+        }
+        let serverWinsStreak = (mergedStreakLastDay == serverLastDay && mergedStreakCount == serverCount)
+        let mergedDailyDone = max(localStreak.dailyDone, serverStreak.dailyDone ?? "")
+        let serverQuizDate = serverStreak.dailyQuizDate ?? ""
+        let serverQuizCount = serverStreak.dailyQuizCount ?? 0
+        let mergedQuizDate: String
+        let mergedQuizCount: Int
+        if serverQuizDate > localStreak.dailyQuizDate {
+            mergedQuizDate = serverQuizDate
+            mergedQuizCount = serverQuizCount
+        } else if serverQuizDate == localStreak.dailyQuizDate {
+            mergedQuizDate = localStreak.dailyQuizDate
+            mergedQuizCount = max(localStreak.dailyQuizCount, serverQuizCount)
+        } else {
+            mergedQuizDate = localStreak.dailyQuizDate
+            mergedQuizCount = localStreak.dailyQuizCount
+        }
+        let mergedStreak = (
+            count: mergedStreakCount,
+            lastDay: mergedStreakLastDay,
+            dailyDone: mergedDailyDone,
+            dailyQuizDate: mergedQuizDate,
+            dailyQuizCount: mergedQuizCount
+        )
 
         // --- Merge: writing (done outranks traced) ---
         var mergedDone = Set(serverWriting.done)
@@ -610,6 +760,10 @@ final class SyncEngine: ObservableObject {
         mergedTraced.formUnion(localCSVSet("ghar.writing.traced"))
         mergedTraced.subtract(mergedDone)
         let mergedTraceXP = Set(serverWriting.tracexp).union(mergedTraced).union(mergedDone)
+        // Mystery-box claim flags: union server boxes_granted with local
+        // ghar.giftbox.opened so claimed boxes persist across devices/switches.
+        var mergedGiftBoxes = Set(serverWriting.boxesGranted)
+        mergedGiftBoxes.formUnion(localStringSet("ghar.giftbox.opened"))
 
         // --- Merge: Suga ---
         var mergedTaught = Set(serverSuga.taught)
@@ -628,7 +782,9 @@ final class SyncEngine: ObservableObject {
         let mergedBuddyName = localBuddyName.isEmpty ? (serverSuga.name ?? "") : localBuddyName
 
         // --- Merge: My Ghar ---
-        let mergedBones = mergedLifetime
+        // Preserve bonus bones (e.g. House Hunt 10/10 +20 bones) alongside lifetime XP.
+        let localBones = defaults.integer(forKey: "ghar.dog.bones")
+        let mergedBones = max(mergedLifetime, localBones, serverMyGhar.bones)
         // Free decorations (R6): only the purchasable items count toward
         // the 3 free — mystery treasures, cost-0 exclusives and teen
         // prizes are owned but never bought, so they must not burn a
@@ -670,23 +826,14 @@ final class SyncEngine: ObservableObject {
         var mergedRewards = Set(serverRewards)
         mergedRewards.formUnion(localStringSet("ghar.decks.rewarded"))
 
-        // --- Merge: solo-game daily caps (audit #7) — the server is
-        // the shared source of truth. Seed the local caps from the
-        // server's (max-merge, only when the server day is today
-        // Eastern), then push the merged local caps back up so the
-        // server learns about caps earned here, even if an earlier
-        // push failed. Balloon Pop, Bagh-Chal and Fetch keep their own
-        // caps in their views and sync separately.
+        // --- Merge: solo-game daily caps (audit #7) — seed locally here
+        // with zero await points; push back up in the push phase below so
+        // the read-merge-write block stays atomic on @MainActor.
+        let hasServerGames = serverGames?.daily != nil
         if let daily = serverGames?.daily {
             for (game, row) in daily {
                 SoloGameRewards.seedFromServer(game: game, day: row.day ?? "",
                     paid: row.paid ?? 0, xpToday: row.xpToday ?? 0)
-            }
-            for game in SoloGameRewards.syncedGames {
-                await pushGameCap(game: game,
-                    paid: SoloGameRewards.paidGamesToday(game),
-                    xpToday: SoloGameRewards.xpPaidToday(game),
-                    day: SoloGameRewards.todayEastern)
             }
         }
 
@@ -699,6 +846,32 @@ final class SyncEngine: ObservableObject {
         let localCorrectTotal = defaults.integer(forKey: "ghar.quiz.correctTotal")
         let mergedStreakBest = max(localStreakBest, serverQuizStats?.streakBest ?? 0)
         let mergedCorrectTotal = max(localCorrectTotal, serverQuizStats?.correctTotal ?? 0)
+
+        // --- Merge: Shaky Words (per-word latest updatedAt wins, including 0-miss tombstones) ---
+        var serverShakyMap: [String: QuizMissed.Entry] = [:]
+        if let entries = serverShaky?.entries {
+            for e in entries {
+                serverShakyMap[e.wordId] = QuizMissed.Entry(misses: e.misses, updatedAt: e.updatedAt)
+            }
+        } else if let missed = serverShaky?.missed {
+            for (wid, count) in missed {
+                serverShakyMap[wid] = QuizMissed.Entry(misses: count, updatedAt: 1)
+            }
+        }
+        var mergedShaky = serverShakyMap
+        let localShaky = QuizMissed.entries
+        var shakyToPush: [(wordId: String, entry: QuizMissed.Entry)] = []
+        for (wid, loc) in localShaky {
+            if let srv = serverShakyMap[wid] {
+                if loc.updatedAt > srv.updatedAt {
+                    mergedShaky[wid] = loc
+                    shakyToPush.append((wid, loc))
+                }
+            } else {
+                mergedShaky[wid] = loc
+                shakyToPush.append((wid, loc))
+            }
+        }
 
         // --- Merge: Danfe map (Phase 5.4) — union of found places;
         // the Explorer award sticks once either side has granted it. ---
@@ -740,28 +913,44 @@ final class SyncEngine: ObservableObject {
         }
 
         // --- Write the merged values locally (nothing decreases) ---
+        // Defense in depth: verify the active child hasn't changed while
+        // pulling from the server before mutating local UserDefaults.
+        guard defaults.string(forKey: "ghar.account.childId") == childId else { return }
         if mergedSpendable > localSpendable { localSpendable = mergedSpendable }
         if mergedQuiz > localQuizFreeUsed { localQuizFreeUsed = mergedQuiz }
         saveStringSet(mergedHeard, key: "ghar.heard.words")
         saveStringSet(Set(mergedMissions.filter { $0.value == "verified" }.keys), key: "ghar.missions.verified")
-        saveStringSet(Set(mergedMissions.filter { $0.value == "done" }.keys), key: "ghar.missions.completed")
+        // `ghar.missions.completed` holds ALL finished missions (both "done"
+        // and "verified", including teen missions) — every mission counter,
+        // Bhunte dog unlock, and teen reward reads this set.
+        saveStringSet(Set(mergedMissions.keys), key: "ghar.missions.completed")
         saveStringSet(mergedShop, key: "ghar.shop.owned")
         defaults.set(mergedStreak.count, forKey: "ghar.streak.count")
         defaults.set(mergedStreak.lastDay, forKey: "ghar.streak.lastDay")
         defaults.set(mergedStreak.dailyDone, forKey: "ghar.daily.done")
         defaults.set(mergedStreak.dailyQuizDate, forKey: "ghar.daily.quizDate")
         defaults.set(mergedStreak.dailyQuizCount, forKey: "ghar.daily.quizCount")
+        Streak.checkMilestones(mergedStreak.count)
         // Quiz stats (Gemini audit #3): the merged best streak and
         // total correct, so the leaderboard boards match the server.
         defaults.set(mergedStreakBest, forKey: "ghar.quiz.streakBest")
         defaults.set(mergedCorrectTotal, forKey: "ghar.quiz.correctTotal")
+        if serverShaky != nil {
+            QuizMissed.applyMerged(mergedShaky)
+        }
         saveCSVSet(mergedTraced, key: "ghar.writing.traced")
         saveCSVSet(mergedDone, key: "ghar.writing.done")
+        saveStringSet(mergedGiftBoxes, key: "ghar.giftbox.opened")
         saveStringSet(mergedTaught, key: "ghar.buddy.taught")
         defaults.set(mergedFedCount, forKey: "ghar.buddy.fed")
+        defaults.set(mergedFedDate, forKey: "ghar.buddy.fedDate")
         defaults.set(mergedBuddyName, forKey: "ghar.buddy.name")
         defaults.set(mergedBones, forKey: "ghar.dog.bones")
-        defaults.set(mergedBones, forKey: "ghar.dog.bonesSyncedXP")
+        // Track bonesSyncedXP against *spendable* XP (`ghar.xp.total`), NOT
+        // lifetime bones — otherwise spending XP in the shop made bonesSyncedXP
+        // higher than totalXP and blocked earning new bones until recouped!
+        defaults.set(localSpendable, forKey: "ghar.dog.bonesSyncedXP")
+        defaults.set(true, forKey: "ghar.dog.bonesInit")
         saveStringSet(mergedSetBonuses, key: "ghar.sets.awarded")
         defaults.set(mergedLevel, forKey: "ghar.dog.stage")
         defaults.set(mergedDogName, forKey: "ghar.dog.name")
@@ -778,10 +967,19 @@ final class SyncEngine: ObservableObject {
         defaults.set(mergedGName, forKey: "ghar.leaderboard.groupName")
         defaults.set(mergedGroup.isEmpty || mergedNick.isEmpty ? "" : childId,
                      forKey: "ghar.leaderboard.childId")
+        WidgetSharedStore.syncFromApp()
 
         // --- Push the merged values back up (per-domain; one bad call
         // must not block the rest, so each push swallows its own error
         // and the next sync retries it) ---
+        if hasServerGames {
+            for game in SoloGameRewards.syncedGames {
+                await pushGameCap(game: game,
+                    paid: SoloGameRewards.paidGamesToday(game),
+                    xpToday: SoloGameRewards.xpPaidToday(game),
+                    day: SoloGameRewards.todayEastern)
+            }
+        }
         var serverXP = serverProgress.xp ?? 0
         do {
             serverXP = try await pushXP(childId: childId, target: mergedLifetime,
@@ -868,6 +1066,14 @@ final class SyncEngine: ObservableObject {
                 ])
             } catch { lastError = (error as? AuthError)?.message ?? error.localizedDescription }
         }
+        if serverShaky != nil && !shakyToPush.isEmpty {
+            let payload: [[String: Any]] = shakyToPush.map {
+                ["word_id": $0.wordId, "misses": $0.entry.misses, "updated_at": $0.entry.updatedAt]
+            }
+            do {
+                try await postOK("/accounts/children/\(childId)/shaky-words", body: ["words": payload])
+            } catch { lastError = (error as? AuthError)?.message ?? error.localizedDescription }
+        }
 
         for word in mergedTraced where !serverWriting.traced.contains(word) && !serverWriting.done.contains(word) {
             do {
@@ -885,6 +1091,12 @@ final class SyncEngine: ObservableObject {
             do {
                 try await postOK("/accounts/children/\(childId)/writing",
                     body: ["trace_xp": word])
+            } catch { lastError = (error as? AuthError)?.message ?? error.localizedDescription }
+        }
+        for section in mergedGiftBoxes where !serverWriting.boxesGranted.contains(section) {
+            do {
+                try await postOK("/accounts/children/\(childId)/writing",
+                    body: ["section": section])
             } catch { lastError = (error as? AuthError)?.message ?? error.localizedDescription }
         }
 

@@ -65,7 +65,7 @@ RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 RESEND_FROM = os.environ.get("RESEND_FROM", "onboarding@resend.dev")
 WEB_ORIGIN = os.environ.get("WEB_ORIGIN", "https://d2ie4a5rdlljd6.cloudfront.net")
 
-# Stripe one-time unlock ($7.99 family). Keys come from Fly secrets —
+# Stripe one-time unlock ($9.99 family). Keys come from Fly secrets —
 # never hardcode them. STRIPE_SECRET_KEY is the secret key (sk_test_...
 # in test mode, sk_live_... in live mode). The webhook secret lives in
 # the stripe_pay module (STRIPE_WEBHOOK_SECRET). With no key set,
@@ -76,7 +76,7 @@ def _stripe_secret_key() -> str:
     return os.environ.get("STRIPE_SECRET_KEY", "")
 
 
-STRIPE_PRICE_CENTS = 799  # $7.99 one-time, USD
+STRIPE_PRICE_CENTS = 999  # $9.99 one-time, USD
 STRIPE_PRODUCT_NAME = "Ghar \u2014 Unlock Everything (Family)"
 # Sign in with Google: the OAuth client id (public - it also ships in
 # signin.html). Empty means Google sign-in is off and fails closed.
@@ -101,6 +101,15 @@ SIGNIN_EMAIL_PER_HOUR = 10         # per email address
 SIGNIN_IP_PER_HOUR = 30           # per source IP (households share one)
 SIGNIN_GLOBAL_PER_DAY = 200       # total sign-in emails per day
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+# App Store review demo account (2026-12-06). The reviewer signs in
+# with DEMO_EMAIL + DEMO_CODE — a fixed 6-digit code, no inbox access
+# needed. Scoped strictly to DEMO_EMAIL (see the verify-code bypass);
+# it cannot sign in any other account. The demo parent + learner +
+# Premium are seeded by _ensure_demo_account() in _db().
+DEMO_EMAIL = "demo@gharlearn.com"
+DEMO_CODE = "123456"
+DEMO_CHILD_NAME = "Alex"
 
 
 _SCHEMA_READY = False
@@ -143,6 +152,66 @@ def _housekeeping(conn: sqlite3.Connection) -> None:
             conn.rollback()
         except Exception:
             pass
+
+
+def _ensure_demo_account(conn: sqlite3.Connection) -> None:
+    """Seed the App Store review demo account (2026-12-06). Idempotent:
+    only creates the parent + learner when they are missing, and
+    re-asserts Premium unlocked so the reviewer always lands on a
+    Premium account even if the row was somehow altered. Demo data
+    only — no real user, no real purchase. Called from _db() once per
+    process (after the schema is ready)."""
+    now = time.time()
+    row = conn.execute("SELECT id FROM parents WHERE email = ?", (DEMO_EMAIL,)).fetchone()
+    if row:
+        parent_id = row["id"]
+    else:
+        parent_id = secrets.token_hex(12)
+        conn.execute(
+            "INSERT INTO parents (id, email, created_at) VALUES (?, ?, ?)",
+            (parent_id, DEMO_EMAIL, now),
+        )
+    # Premium unlocked on BOTH rails so the effective unlock is True
+    # whichever side the app reads. The *_at timestamps are set so the
+    # dashboard shows a purchase date, not a blank.
+    pcols = [r["name"] for r in conn.execute("PRAGMA table_info(parents)").fetchall()]
+    sets = []
+    params = []
+    if "unlocked" in pcols:
+        sets.append("unlocked = 1")
+    if "unlocked_at" in pcols:
+        sets.append("unlocked_at = ?")
+        params.append(now)
+    if "unlocked_apple" in pcols:
+        sets.append("unlocked_apple = 1")
+    if "apple_unlocked_at" in pcols:
+        sets.append("apple_unlocked_at = ?")
+        params.append(now)
+    if sets:
+        conn.execute(
+            f"UPDATE parents SET {', '.join(sets)} WHERE id = ?",
+            (*params, parent_id),
+        )
+    # One learner, so the app auto-selects them at sign-in.
+    kid = conn.execute(
+        "SELECT id FROM children WHERE parent_id = ? ORDER BY created_at LIMIT 1",
+        (parent_id,),
+    ).fetchone()
+    if not kid:
+        conn.execute(
+            "INSERT INTO children (id, parent_id, name, xp, quiz_free_used, created_at) "
+            "VALUES (?, ?, ?, 0, 0, ?)",
+            (secrets.token_hex(12), parent_id, DEMO_CHILD_NAME, now),
+        )
+    # Game notifications on, matching the app's default-on.
+    conn.execute(
+        "INSERT OR IGNORE INTO parent_prefs (parent_id, game_notify) VALUES (?, 1)",
+        (parent_id,),
+    )
+    conn.execute(
+        "UPDATE parent_prefs SET game_notify = 1 WHERE parent_id = ?",
+        (parent_id,),
+    )
 
 
 def _db() -> sqlite3.Connection:
@@ -244,7 +313,7 @@ def _db() -> sqlite3.Connection:
                FOREIGN KEY (parent_id) REFERENCES parents(id))"""
     )
     # Migration: Stripe one-time unlock (added 2026-11-16, built
-    # 2026-11-09). unlocked=1 means this family bought the $7.99 web
+    # 2026-11-09). unlocked=1 means this family bought the $9.99 web
     # unlock (set only by the verified Stripe webhook in stripe_pay —
     # never by the client). stripe_* ids are kept for support lookups
     # and for matching a refund to the family it came from.
@@ -260,7 +329,7 @@ def _db() -> sqlite3.Connection:
     if "stripe_payment_intent" not in pcols:
         conn.execute("ALTER TABLE parents ADD COLUMN stripe_payment_intent TEXT")
     # Migration: Apple one-time unlock (added 2026-12-02, Ghar 1.1 Phase 2).
-    # unlocked_apple=1 means this family bought the $7.99 in-app purchase
+    # unlocked_apple=1 means this family bought the $9.99 in-app purchase
     # (StoreKit 2), set only by the verified /accounts/apple-claim or by
     # an App Store Server Notification (REFUND_REVERSED reinstates it).
     # The effective unlock is unlocked OR unlocked_apple; a refund on one
@@ -533,6 +602,19 @@ def _db() -> sqlite3.Connection:
                PRIMARY KEY (child_id, day),
                FOREIGN KEY (child_id) REFERENCES children(id))"""
     )
+    # Shaky words (missed quiz words, synced between website and iOS app):
+    # stores misses >= 0 with per-word updated_at so clearing/mastering a
+    # word on one device (misses = 0 tombstone) clears it on every device
+    # instead of resurrecting on the next sync.
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS quiz_missed (
+               child_id TEXT NOT NULL,
+               word_id TEXT NOT NULL,
+               misses INTEGER NOT NULL DEFAULT 1,
+               updated_at REAL NOT NULL,
+               PRIMARY KEY (child_id, word_id),
+               FOREIGN KEY (child_id) REFERENCES children(id))"""
+    )
     # Leaderboard identity: which nickname + group code this child uses,
     # so a new device reconnects to the same score instead of starting
     # blank. The scores themselves already live in the leaderboard table.
@@ -589,6 +671,9 @@ def _db() -> sqlite3.Connection:
                game_notify INTEGER NOT NULL DEFAULT 0,
                FOREIGN KEY (parent_id) REFERENCES parents(id))"""
     )
+    # App Store review demo account (2026-12-06): seed it once the
+    # schema exists, so the reviewer can sign in with the fixed code.
+    _ensure_demo_account(conn)
     conn.commit()
     _SCHEMA_READY = True
     return conn
@@ -992,6 +1077,22 @@ def verify_code(body: VerifyCodeIn, request: Request):
     conn = _db()
     try:
         _enforce_auth_abuse_limits(conn, request)
+        # App Store review demo account (2026-12-06): the fixed code
+        # for DEMO_EMAIL only — no emailed code, no signin_codes row,
+        # no expiry, no attempt counting. Scoped strictly to the demo
+        # email; any other email falls through to the normal check.
+        # secrets.compare_digest so the code comparison is constant-time.
+        if email == DEMO_EMAIL and secrets.compare_digest(code, DEMO_CODE):
+            demo = conn.execute(
+                "SELECT id FROM parents WHERE email = ?", (email,)
+            ).fetchone()
+            if demo:
+                payload = _session_for_parent(conn, demo["id"])
+                _log_signin(conn, demo["id"], "demo")
+                return payload
+            # Seed should have created it (_db calls _ensure_demo_account);
+            # fail closed like any other bad code if it somehow is not there.
+            raise HTTPException(status_code=401, detail="Code expired or incorrect")
         # The latest unused code for this email is the only live one
         # (a fresh request invalidates earlier codes).
         row = conn.execute(
@@ -1179,6 +1280,7 @@ def me_overview(request: Request):
         ("mystery", get_mystery),
         ("streak", get_streak),
         ("quiz_stats", get_quiz_stats),
+        ("shaky_words", get_shaky_words),
         ("today", get_today),
         ("map", get_map),
         ("deck_rewards", get_deck_rewards),
@@ -1207,7 +1309,7 @@ def me_overview(request: Request):
 
 @router.post("/checkout")
 def create_checkout_session(request: Request):
-    """Create a Stripe Checkout Session for the $7.99 one-time family
+    """Create a Stripe Checkout Session for the $9.99 one-time family
     unlock. Requires the parent session token. One purchase unlocks the
     whole family account (all children). Returns {"checkout_url": ...}
     — the browser redirects there to pay, then returns to the site.
@@ -1617,11 +1719,27 @@ def get_streak(child_id: str, request: Request):
         conn.close()
 
 
+def _is_next_day(older_day: str, newer_day: str) -> bool:
+    """True when newer_day is exactly 1 calendar day after older_day."""
+    if not older_day or not newer_day or not _is_date(older_day) or not _is_date(newer_day):
+        return False
+    from datetime import datetime, timedelta
+    try:
+        d1 = datetime.strptime(older_day, "%Y-%m-%d")
+        d2 = datetime.strptime(newer_day, "%Y-%m-%d")
+        return (d2 - d1) == timedelta(days=1)
+    except ValueError:
+        return False
+
+
 @router.post("/children/{child_id}/streak")
 def save_streak(child_id: str, body: StreakIn, request: Request):
     """Save streak state. Merge rule: the row with the latest last_day
-    wins; on a tie the higher count wins. Daily fields follow the same
-    latest-date rule, so a stale device can never rewind the streak."""
+    wins; on a tie the higher count wins. If one side's last_day is the
+    very next calendar day after the other's (e.g. device B finished
+    today before syncing yesterday's streak from device A), continue
+    the streak via max(newer_count, older_count + 1) instead of
+    clobbering a consecutive streak back down to 1."""
     for d in (body.last_day, body.daily_done, body.daily_quiz_date):
         if d and not _is_date(d):
             raise HTTPException(status_code=422, detail="Dates must be YYYY-MM-DD")
@@ -1642,8 +1760,19 @@ def save_streak(child_id: str, body: StreakIn, request: Request):
         ).fetchone()
         if row:
             count, last_day = row["count"], row["last_day"]
-            if body.last_day > last_day or (body.last_day == last_day and body.count > count):
-                count, last_day = max(body.count, 0), body.last_day
+            incoming_count = max(body.count, 0)
+            if body.last_day > last_day:
+                if _is_next_day(last_day, body.last_day) and count > 0:
+                    count = max(incoming_count, count + 1)
+                else:
+                    count = incoming_count
+                last_day = body.last_day
+            elif body.last_day == last_day:
+                count = max(count, incoming_count)
+            elif _is_next_day(body.last_day, last_day) and incoming_count > 0:
+                # Incoming device had yesterday's streak while server already
+                # recorded today with a lower count — rescue the consecutive streak.
+                count = max(count, incoming_count + 1)
             daily_done = max(row["daily_done"], body.daily_done) if body.daily_done else row["daily_done"]
             if body.daily_quiz_date > row["daily_quiz_date"]:
                 daily_quiz_date, daily_quiz_count = body.daily_quiz_date, max(body.daily_quiz_count, 0)
@@ -2321,7 +2450,7 @@ def get_games(child_id: str, request: Request):
         parent = _parent_from_session(conn, request)
         _child_of_parent(conn, parent["id"], child_id)
         daily = conn.execute(
-            "SELECT game, day, paid, xp_today FROM game_daily WHERE child_id = ?",
+            "SELECT game, day, paid, xp_today FROM game_daily WHERE child_id = ? ORDER BY day ASC",
             (child_id,),
         ).fetchall()
         best = conn.execute(
@@ -2377,8 +2506,8 @@ def save_game(child_id: str, body: GameIn, request: Request):
             # day value; the format was already validated above.
             day = _today_eastern()
             row = conn.execute(
-                "SELECT day, paid, xp_today FROM game_daily WHERE child_id = ? AND game = ?",
-                (child_id, body.game),
+                "SELECT day, paid, xp_today FROM game_daily WHERE child_id = ? AND game = ? AND day = ?",
+                (child_id, body.game, day),
             ).fetchone()
             if row and row["day"] == day:
                 paid = max(row["paid"], body.paid, 0)
@@ -2414,6 +2543,93 @@ def save_game(child_id: str, body: GameIn, request: Request):
             )
         conn.commit()
         return {"ok": True}
+    finally:
+        conn.close()
+
+
+class ShakyWordEntryIn(BaseModel):
+    word_id: str = Field(..., min_length=1, max_length=80)
+    misses: int = Field(0, ge=0, le=999)
+    updated_at: float = Field(0.0, ge=0.0)
+
+
+class ShakyWordsIn(BaseModel):
+    words: list[ShakyWordEntryIn] = Field(default_factory=list, max_length=500)
+    # Convenience single-word fields so website/simple callers can POST one word.
+    word_id: str = Field("", max_length=80)
+    misses: int = Field(-1, ge=-1, le=999)
+    updated_at: float = Field(0.0, ge=0.0)
+
+
+def _shaky_words_payload(conn, child_id: str) -> dict:
+    rows = conn.execute(
+        "SELECT word_id, misses, updated_at FROM quiz_missed WHERE child_id = ?",
+        (child_id,),
+    ).fetchall()
+    missed = {r["word_id"]: r["misses"] for r in rows if r["misses"] > 0}
+    entries = [
+        {"word_id": r["word_id"], "misses": r["misses"], "updated_at": r["updated_at"]}
+        for r in rows
+    ]
+    return {"missed": missed, "entries": entries}
+
+
+@router.get("/children/{child_id}/shaky-words")
+def get_shaky_words(child_id: str, request: Request):
+    """A child's shaky (missed) quiz words, with per-word timestamps &
+    zero-miss tombstones so mastering a word syncs cleanly across devices."""
+    conn = _db()
+    try:
+        parent = _parent_from_session(conn, request)
+        _child_of_parent(conn, parent["id"], child_id)
+        return _shaky_words_payload(conn, child_id)
+    finally:
+        conn.close()
+
+
+@router.post("/children/{child_id}/shaky-words")
+def save_shaky_words(child_id: str, body: ShakyWordsIn, request: Request):
+    """Merge shaky words using per-word latest updated_at (last-write-wins),
+    clamping future timestamps so a skewed device clock can't lock a word."""
+    now = time.time()
+    max_ts = now + 60.0
+    items = list(body.words)
+    if body.word_id and body.misses >= 0:
+        items.append(
+            ShakyWordEntryIn(
+                word_id=body.word_id,
+                misses=body.misses,
+                updated_at=body.updated_at or now,
+            )
+        )
+    conn = _db()
+    try:
+        parent = _parent_from_session(conn, request)
+        _child_of_parent(conn, parent["id"], child_id)
+        for item in items:
+            wid = item.word_id.strip()
+            if not wid:
+                continue
+            ts = min(item.updated_at if item.updated_at > 0 else now, max_ts)
+            existing = conn.execute(
+                "SELECT misses, updated_at FROM quiz_missed WHERE child_id = ? AND word_id = ?",
+                (child_id, wid),
+            ).fetchone()
+            if existing is None or ts > existing["updated_at"] or (
+                ts == existing["updated_at"] and item.misses != existing["misses"]
+            ):
+                conn.execute(
+                    """INSERT INTO quiz_missed (child_id, word_id, misses, updated_at)
+                       VALUES (?, ?, ?, ?)
+                       ON CONFLICT(child_id, word_id) DO UPDATE SET
+                         misses = excluded.misses,
+                         updated_at = excluded.updated_at""",
+                    (child_id, wid, item.misses, ts),
+                )
+        conn.commit()
+        payload = _shaky_words_payload(conn, child_id)
+        payload["ok"] = True
+        return payload
     finally:
         conn.close()
 
@@ -2840,7 +3056,7 @@ def admin_tables(request: Request):
         "streaks", "map_found", "map_state", "deck_rewards",
         "writing", "trace_xp", "writing_boxes", "writing_state",
         "suga_taught", "suga_state", "myghar",
-        "game_daily", "game_best", "quiz_stats", "quiz_daily",
+        "game_daily", "game_best", "quiz_stats", "quiz_daily", "quiz_missed",
         "leaderboard_identity", "myname", "spend_keys",
     ]
     conn = _db()
@@ -2939,6 +3155,7 @@ def delete_child(child_id: str, request: Request):
         conn.execute("DELETE FROM game_best WHERE child_id = ?", (child_id,))
         conn.execute("DELETE FROM quiz_stats WHERE child_id = ?", (child_id,))
         conn.execute("DELETE FROM quiz_daily WHERE child_id = ?", (child_id,))
+        conn.execute("DELETE FROM quiz_missed WHERE child_id = ?", (child_id,))
         conn.execute("DELETE FROM leaderboard_identity WHERE child_id = ?", (child_id,))
         conn.execute("DELETE FROM myname WHERE child_id = ?", (child_id,))
         conn.execute("DELETE FROM spend_keys WHERE child_id = ?", (child_id,))
@@ -3008,6 +3225,7 @@ def delete_account(request: Request):
             conn.execute(f"DELETE FROM game_best WHERE child_id IN ({ph})", child_ids)
             conn.execute(f"DELETE FROM quiz_stats WHERE child_id IN ({ph})", child_ids)
             conn.execute(f"DELETE FROM quiz_daily WHERE child_id IN ({ph})", child_ids)
+            conn.execute(f"DELETE FROM quiz_missed WHERE child_id IN ({ph})", child_ids)
             conn.execute(f"DELETE FROM leaderboard_identity WHERE child_id IN ({ph})", child_ids)
             conn.execute(f"DELETE FROM myname WHERE child_id IN ({ph})", child_ids)
             if conn.execute("SELECT name FROM sqlite_master WHERE type='table'"

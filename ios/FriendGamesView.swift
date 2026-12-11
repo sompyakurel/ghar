@@ -19,6 +19,7 @@ import SwiftUI
 ///   winner +10 XP, the other finisher +2, a draw +5 each.
 struct FriendGamesView: View {
     let pack: ContentPack?
+    @ObservedObject private var premium = PremiumManager.shared
 
     @State private var friends: FriendList?
     @State private var games: [FriendGame] = []
@@ -72,11 +73,14 @@ struct FriendGamesView: View {
     /// reload — the next load finds it. The pending id is in-memory
     /// (PushManager), not a UserDefaults key, so the learner switch's
     /// wipeLocalProgress doesn't erase it mid-flight.
+    @State private var pendingRefreshedId: String?
+
     private func openPendingGame() {
         guard let pending = PushManager.shared.pendingGameId else { return }
         if let game = games.first(where: { $0.id == pending }) {
             PushManager.shared.pendingGameId = nil
             PushManager.shared.pendingChildId = nil
+            pendingRefreshedId = nil
             activeGame = game
             return
         }
@@ -90,8 +94,16 @@ struct FriendGamesView: View {
             }
             return
         }
+        // Game might have just been created while the hub was already open:
+        // refresh once before giving up on the deep link.
+        if pendingRefreshedId != pending {
+            pendingRefreshedId = pending
+            Task { await load() }
+            return
+        }
         PushManager.shared.pendingGameId = nil
         PushManager.shared.pendingChildId = nil
+        pendingRefreshedId = nil
     }
 
     var body: some View {
@@ -166,11 +178,12 @@ struct FriendGamesView: View {
                                     }
                                 }
                             }
-                            if !FriendGamesAPI.canPlay(selectedGame, isUnlocked: PremiumManager.shared.isUnlocked) {
+                            if !FriendGamesAPI.canPlay(selectedGame, isUnlocked: premium.isUnlocked) {
                                 Text("🔒 \(selectedGame.name) is part of Ghar Premium — on the free tier, friends play Balloon Pop, Memory Match and Quiz Blitz.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                                Button("🔓 Unlock Premium · $7.99 one-time") {
+                                let priceLabel = premium.product.map { " · \($0.displayPrice) one-time" } ?? " · one-time"
+                                Button("🔓 Unlock Premium\(priceLabel)") {
                                     showPaywall = true
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -298,12 +311,13 @@ private struct FriendGameRow: View {
             Spacer()
             if game.status == "active" {
                 if let gameID = game.gameID, gameID.isPlayableInApp {
-                    let playable = game.kind == .board ? (game.myTurn == true) : (game.iPlayed != true)
+                    let playable = game.kind == .board ? true : (game.iPlayed != true)
                     let tierLocked = !FriendGamesAPI.canPlay(gameID, isUnlocked: PremiumManager.shared.isUnlocked)
                     if tierLocked {
                         Text("🔒 Premium").font(.caption).foregroundStyle(.secondary)
                     } else if playable {
-                        Button(game.kind == .board ? "Open" : "Play") { onOpen() }
+                        let label = game.kind == .board ? (game.myTurn == true ? "Open" : "View") : "Play"
+                        Button(label) { onOpen() }
                             .buttonStyle(.bordered)
                     }
                 } else {

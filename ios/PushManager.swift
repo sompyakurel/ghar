@@ -18,9 +18,11 @@ import UserNotifications
 final class PushManager: ObservableObject {
     static let shared = PushManager()
 
-    /// The parent's opt-in for streak reminders. Off by default —
-    /// nothing is sent until the parent turns it on in the Parent
-    /// Dashboard.
+    /// The parent's opt-in for streak reminders. On by default once
+    /// notifications are allowed — the dashboard defaults it on until
+    /// the parent explicitly turns it off (see
+    /// defaultStreakRemindersIfAllowed). An explicit off is always
+    /// respected, never overridden.
     @Published private(set) var isEnabled: Bool {
         didSet { UserDefaults.standard.set(isEnabled, forKey: Self.enabledKey) }
     }
@@ -42,6 +44,15 @@ final class PushManager: ObservableObject {
     private var gameExplicit: Bool {
         get { UserDefaults.standard.bool(forKey: Self.gameExplicitKey) }
         set { UserDefaults.standard.set(newValue, forKey: Self.gameExplicitKey) }
+    }
+
+    /// Whether the parent ever explicitly set the streak toggle (on or
+    /// off). The default-ON rule only applies while this is false — an
+    /// explicit off is always respected, never overridden. Mirrors
+    /// gameExplicit.
+    private var remindersExplicit: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.remindersExplicitKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.remindersExplicitKey) }
     }
 
     /// The game to open when the parent taps a duel-game notification.
@@ -80,6 +91,7 @@ final class PushManager: ObservableObject {
     private static let enabledKey = "ghar.push.remindersEnabled"
     private static let gameEnabledKey = "ghar.push.gameEnabled"
     private static let gameExplicitKey = "ghar.push.gameExplicit"
+    private static let remindersExplicitKey = "ghar.push.remindersExplicit"
     private static let tokenKey = "ghar.push.deviceToken"
     private static let registeredKey = "ghar.push.registeredToken"
     private static let pendingUnregisterKey = "ghar.push.pendingUnregister"
@@ -94,7 +106,9 @@ final class PushManager: ObservableObject {
     /// for both — the endpoint decides, not the key.)
     private var isSandbox: Bool {
         #if DEBUG
-        return true
+        // TestFlight builds use production APNs even if compiled with DEBUG.
+        let isTestFlight = Bundle.main.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt"
+        return !isTestFlight
         #else
         return false
         #endif
@@ -152,11 +166,42 @@ final class PushManager: ObservableObject {
     func enable() async -> Bool {
         let granted = await requestPermission()
         guard granted else { return false }
+        remindersExplicit = true
         isEnabled = true
         UIApplication.shared.registerForRemoteNotifications()
         await registerIfNeeded()
         await defaultGameNotificationsIfAllowed()
         return true
+    }
+
+    /// Ask for notification permission on app load (first launch only)
+    /// and, when granted, turn BOTH kinds on: streak reminders and
+    /// duel-game notifications. Only fires while the system status is
+    /// .notDetermined — iOS shows the prompt once, so after the parent
+    /// answers (allow or deny) this no-ops on every later launch and
+    /// the choice stands. The server game flag is posted now when
+    /// signed in; when not signed in yet, gameExplicit stays false so
+    /// syncGamePref on sign-in posts it (see
+    /// defaultGameNotificationsIfAllowed).
+    func requestOnLaunchIfNeeded() async {
+        let status = await authorizationStatus()
+        guard status == .notDetermined else { return }
+        let granted = await requestPermission()
+        guard granted else { return }
+        remindersExplicit = true
+        isEnabled = true
+        isGameEnabled = true
+        UIApplication.shared.registerForRemoteNotifications()
+        if AuthService.shared.isSignedIn {
+            do {
+                let body = try JSONEncoder().encode(GameNotifyBody(enabled: true))
+                _ = try await AuthService.shared.authorizedData(path: "/accounts/game-notifications", method: "POST", jsonBody: body)
+                gameExplicit = true
+            } catch {
+                // Not fatal — sign-in sync posts the server flag instead.
+            }
+            await registerIfNeeded()
+        }
     }
 
     /// Default game notifications ON when the parent already allowed
@@ -166,9 +211,14 @@ final class PushManager: ObservableObject {
     /// (streak enable) and when the game pref syncs on sign-in, so a
     /// parent who allowed notifications gets game pushes without having
     /// to find a second toggle. No-ops when permission isn't granted
-    /// or the game toggle was already chosen.
+    /// or the game toggle was already chosen. The guard is only on
+    /// gameExplicit, NOT on isGameEnabled: app load can turn the local
+    /// flag on before the parent signs in, and the server flag still
+    /// needs posting on sign-in — skipping it because the local flag
+    /// is already on would leave game pushes gated off server-side.
     func defaultGameNotificationsIfAllowed() async {
-        guard !gameExplicit, !isGameEnabled else { return }
+        guard AuthService.shared.isSignedIn else { return }
+        guard !gameExplicit else { return }
         let status = await authorizationStatus()
         guard status == .authorized || status == .provisional || status == .ephemeral else { return }
         do {
@@ -177,7 +227,29 @@ final class PushManager: ObservableObject {
         } catch {
             return
         }
+        gameExplicit = true
         isGameEnabled = true
+        UIApplication.shared.registerForRemoteNotifications()
+        await registerIfNeeded()
+    }
+
+    /// Default streak reminders ON when the parent already allowed
+    /// notifications. Only applies while the parent never explicitly
+    /// set the streak toggle (remindersExplicit is false) — an
+    /// explicit off is always respected. This is the piece the game
+    /// side already had (defaultGameNotificationsIfAllowed) but the
+    /// streak side was missing: a parent who allowed notifications
+    /// in Settings after denying at launch got game pings defaulted
+    /// on but streak reminders stayed off. Called on dashboard open
+    /// and on foreground, next to the game default-on. No server
+    /// flag to post for streaks — the registered device token is
+    /// what lets the server send them.
+    func defaultStreakRemindersIfAllowed() async {
+        guard !remindersExplicit else { return }
+        guard !isEnabled else { return }
+        let status = await authorizationStatus()
+        guard status == .authorized || status == .provisional || status == .ephemeral else { return }
+        isEnabled = true
         UIApplication.shared.registerForRemoteNotifications()
         await registerIfNeeded()
     }
@@ -193,6 +265,7 @@ final class PushManager: ObservableObject {
     /// sign-in finishes the job — otherwise reminders would keep
     /// arriving after opt-out.
     func disable() async {
+        remindersExplicit = true
         isEnabled = false
         guard !isGameEnabled else { return }
         registeredToken = nil
@@ -264,6 +337,7 @@ final class PushManager: ObservableObject {
             let data = try await AuthService.shared.authorizedData(path: "/accounts/game-notifications", method: "GET", jsonBody: nil)
             let pref = try JSONDecoder().decode(GameNotifyResponse.self, from: data)
             if pref.set {
+                gameExplicit = true
                 isGameEnabled = pref.enabled
             } else {
                 await defaultGameNotificationsIfAllowed()
@@ -284,13 +358,16 @@ final class PushManager: ObservableObject {
         isEnabled = false
         isGameEnabled = false
         gameExplicit = false
+        remindersExplicit = false
         pendingUnregister = false
         pendingGameId = nil
         pendingChildId = nil
     }
 
-    /// The system permission prompt. Parent-gated: only ever called
-    /// from the Parent Dashboard toggle, never on first launch.
+    /// The system permission prompt. Called on app load (first launch
+    /// only, while the status is .notDetermined) and from the Parent
+    /// Dashboard toggles. iOS shows it once per app, so a second call
+    /// after the parent answered just returns the stored choice.
     private func requestPermission() async -> Bool {
         do {
             return try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
