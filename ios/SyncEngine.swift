@@ -567,6 +567,10 @@ final class SyncEngine: ObservableObject {
         "ghar.myghar.toured",
         "ghar.lessonTour.done",
         "ghar.digestExplicit",
+        // The one-time celebratory paywall is a device memory, not a
+        // learner's: wiping it re-popped the paywall on every switch
+        // to a kid who had already finished the free tier.
+        "ghar.paywall.celebrated",
         "ghar.sync.pendingSpends",
         "ghar.househunt.parentApproved",
         "ghar.househunt.freeScansDate",
@@ -991,6 +995,17 @@ final class SyncEngine: ObservableObject {
         // Defense in depth: verify the active child hasn't changed while
         // pulling from the server before mutating local UserDefaults.
         guard defaults.string(forKey: "ghar.account.childId") == childId else { return }
+        // A learner with real server progress is NOT new, whatever this
+        // device thinks. Tour/welcome flags are device-local, so a
+        // returning family on a fresh phone got the full first-time
+        // treatment after signing in. Server progress settles it.
+        if (serverProgress.xp ?? 0) > 0 || !serverMissions.isEmpty
+            || !serverShop.isEmpty || !serverRewards.isEmpty
+            || serverProgress.heard.values.contains(where: { !$0.isEmpty }) {
+            defaults.set(true, forKey: "ghar.welcome.played")
+            defaults.set(true, forKey: "ghar.myghar.toured")
+            defaults.set(true, forKey: "ghar.lessonTour.done")
+        }
         if mergedSpendable != localSpendable { localSpendable = mergedSpendable }
         if mergedQuiz > localQuizFreeUsed { localQuizFreeUsed = mergedQuiz }
         if let orderData = try? JSONEncoder().encode(shopOrder) {

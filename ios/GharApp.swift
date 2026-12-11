@@ -103,6 +103,15 @@ struct GharApp: App {
                     }
                     if phase == .active {
                         Task {
+                            // Refresh the account itself, not just progress:
+                            // a learner added/deleted on another device, or
+                            // a session that expired while backgrounded,
+                            // otherwise stays stale until a cold launch —
+                            // sync would keep failing silently against a
+                            // child who no longer exists.
+                            if KeychainStore.loadSessionToken() != nil {
+                                _ = await auth.refreshMe()
+                            }
                             await sync.syncNow()
                             await PremiumManager.shared.claimAppleUnlock()
                         }
