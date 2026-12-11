@@ -17,6 +17,11 @@ final class AuthService: ObservableObject {
     @Published private(set) var isSignedIn = false
     @Published private(set) var email: String?
     @Published private(set) var children: [ServerChild] = []
+    /// True once /me (or sign-in) has actually delivered the learner
+    /// list. restoreSession flips isSignedIn before the network
+    /// round-trip, so without this the home screen briefly claims a
+    /// returning family has no learners.
+    @Published private(set) var sessionLoaded = false
     @Published private(set) var isLoading = false
     @Published var errorMessage: String?
 
@@ -241,6 +246,7 @@ final class AuthService: ObservableObject {
     private func applySession(email: String, children: [ServerChild]) {
         self.email = email
         self.children = children
+        sessionLoaded = true
         isSignedIn = true
         // Streak reminders + duel-game notifications: if the parent has
         // either on and iOS already gave us a token, send it now that
@@ -280,6 +286,7 @@ final class AuthService: ObservableObject {
     private func clearLocalSession() {
         KeychainStore.deleteSessionToken()
         isSignedIn = false
+        sessionLoaded = false
         email = nil
         children = []
         // Streak reminders: clear the token registration + opt-in so

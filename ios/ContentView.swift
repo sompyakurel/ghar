@@ -940,6 +940,7 @@ struct ContentView: View {
     @State private var pendingDuelTurns: [FriendGame] = []
     @State private var newLearnerName = ""
     @State private var addingLearner = false
+    @State private var selectingLearnerId: String?
     @State private var addLearnerError: String?
     /// Deep-link into the Friend Games hub: set when the parent taps a
     /// duel-game notification (PushManager.pendingGameId). ContentView
@@ -1264,7 +1265,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private var addLearnerCard: some View {
-        if auth.isSignedIn && auth.children.isEmpty {
+        if auth.isSignedIn && auth.sessionLoaded && auth.children.isEmpty {
             Section {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Add a learner to save progress")
@@ -1298,6 +1299,62 @@ struct ContentView: View {
                     }
                     .disabled(newLearnerName.trimmingCharacters(in: .whitespaces).isEmpty || addingLearner || auth.isLoading)
                     .buttonStyle(.borderedProminent)
+                }
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    /// Returning family, fresh device: signed in with learners on the
+    /// account, but none active on this phone. Auto-select only covers
+    /// the one-learner family — silently picking the first sibling
+    /// would save one kid's XP into another's record — so home asks,
+    /// right at the top, instead of rendering blank progress for
+    /// nobody. Also covers a stale active id (learner deleted on
+    /// another device).
+    @ViewBuilder
+    private var learnerPickerCard: some View {
+        if auth.isSignedIn && !auth.children.isEmpty
+            && !auth.children.contains(where: { $0.id == activeChildId }) {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Who's playing? 👋")
+                        .font(.headline)
+                    Text("Pick a learner and their progress, streak and games will load.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    ForEach(auth.children) { child in
+                        Button {
+                            selectingLearnerId = child.id
+                            Task {
+                                await SyncEngine.shared.switchToChild(childId: child.id, name: child.name)
+                                selectingLearnerId = nil
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Text("🧒")
+                                    .font(.title2)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(child.name)
+                                        .font(.body.bold())
+                                        .foregroundStyle(.primary)
+                                    Text("\(child.xp) XP")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if selectingLearnerId == child.id {
+                                    ProgressView()
+                                } else {
+                                    Text("Play →")
+                                        .font(.subheadline.bold())
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(selectingLearnerId != nil)
+                    }
                 }
                 .padding(.vertical, 4)
             }
@@ -1750,6 +1807,7 @@ struct ContentView: View {
                         List {
                             signInCard
                             addLearnerCard
+                            learnerPickerCard
                             pendingDuelsCard
                             homeMascotSection
                             // The next-up guide: one clear "do this next"
