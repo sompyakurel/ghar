@@ -93,10 +93,13 @@ check("POST admin, no secret -> 401", r.status_code == 401, f"got {r.status_code
 r = client.post("/admin/streak-reminders", json={}, headers={"X-Cron-Secret": "wrong"})
 check("POST admin, wrong secret -> 401", r.status_code == 401, f"got {r.status_code}")
 r = client.post("/admin/streak-reminders", json={}, headers=admin_headers())
-if now_et.hour == 19:
-    check("POST admin, no force at 7pm -> runs (not skipped)", r.status_code == 200 and "skipped" not in r.json(), f"got {r.status_code} {r.text}")
+# Evening window is 19:00-23:00 ET (widened Dec 12, 2026: GitHub
+# scheduled runs arrive hours late; the in-process thread is the
+# primary trigger and reminder_log dedups per child per day).
+if 19 <= now_et.hour < 23:
+    check("POST admin, no force in evening window -> runs (not skipped)", r.status_code == 200 and "skipped" not in r.json(), f"got {r.status_code} {r.text}")
 else:
-    check("POST admin, no force off-hours -> 200 skipped", r.status_code == 200 and r.json().get("skipped") == "not 7pm ET", f"got {r.status_code} {r.text}")
+    check("POST admin, no force off-hours -> 200 skipped", r.status_code == 200 and r.json().get("skipped") == "outside 7-11pm ET window", f"got {r.status_code} {r.text}")
 
 print("== At-risk logic (force=true, APNs mocked) ==")
 # Mock the APNs sender: record calls, always succeed.
