@@ -78,6 +78,19 @@ struct MemoryMatchSoloView: View {
     @State private var isNewBest = false
     @State private var dealGen = 0
     @State private var finishedAt: Date?
+    // SharePlay: host deals and goes first; turns alternate, a match
+    // keeps your turn and scores the pair. Solo play is untouched
+    // when not connected.
+    @ObservedObject private var sharePlay = MemorySharePlayManager.shared
+    @State private var hostTurn = true
+    @State private var hostPairs = 0
+    @State private var guestPairs = 0
+
+    private var myTurn: Bool {
+        !sharePlay.isConnected || hostTurn == sharePlay.isInitiator
+    }
+    private var myPairs: Int { sharePlay.isInitiator ? hostPairs : guestPairs }
+    private var theirPairs: Int { sharePlay.isInitiator ? guestPairs : hostPairs }
 
     private var elapsed: TimeInterval {
         guard let startedAt else { return 0 }
@@ -145,6 +158,38 @@ struct MemoryMatchSoloView: View {
                 }
                 .padding(.horizontal)
 
+                HStack(spacing: 8) {
+                    Button {
+                        if sharePlay.isConnected {
+                            sharePlay.leave()
+                        } else {
+                            sharePlay.startSharePlay()
+                        }
+                    } label: {
+                        Label(sharePlay.isConnected ? "Live" : "FaceTime",
+                              systemImage: sharePlay.isConnected ? "video.fill" : "shareplay")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(sharePlay.isConnected ? .green : .blue)
+                    .font(.caption)
+                    if sharePlay.isConnected {
+                        Text(myTurn ? "⭐ Your turn" : "⏳ Their turn")
+                            .font(.caption.bold())
+                        Text("You \(myPairs) · Them \(theirPairs)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal)
+                if let spMsg = sharePlay.infoMessage {
+                    Text(spMsg)
+                        .font(.caption2)
+                        .foregroundStyle(sharePlay.isConnected ? .green : .secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
+                }
+
                 if cards.isEmpty {
                     // Difficulty picker (website mode screen): three
                     // big buttons, Medium pre-selected as the default.
@@ -184,7 +229,11 @@ struct MemoryMatchSoloView: View {
                     .padding()
                 } else if finished {
                     VStack(spacing: 12) {
-                        Text("🎉 All matched!").font(.title2).bold()
+                        Text(sharePlay.isConnected
+                             ? (myPairs > theirPairs ? "🏆 You win \(myPairs)–\(theirPairs)!"
+                                : myPairs < theirPairs ? "🎉 They win \(theirPairs)–\(myPairs)!"
+                                : "🤝 It's a tie \(myPairs)–\(theirPairs)!")
+                             : "🎉 All matched!").font(.title2).bold()
                         Text("\(difficulty.label) · Score: \(score)")
                             .font(.headline)
                         Text("\(moves) moves · \(String(format: "%.1f", elapsed))s")
@@ -248,9 +297,75 @@ struct MemoryMatchSoloView: View {
                 }
             }
         }
+        .onAppear { wireSharePlay() }
+        .onDisappear { sharePlay.teardown() }
+        .onChange(of: sharePlay.isConnected) { _, connected in
+            // Host connecting mid-game deals a fresh shared board so
+            // the guest is never stranded on the difficulty picker.
+            if connected && sharePlay.isInitiator && !cards.isEmpty && !finished {
+                deal()
+            }
+        }
+    }
+
+    private func wireSharePlay() {
+        sharePlay.isGameVisible = true
+        sharePlay.onRemoteMessage = { msg in
+            switch msg.kind {
+            case "deal":
+                guard let ids = msg.wordIds, let kinds = msg.kinds,
+                      ids.count == kinds.count else { return }
+                if let d = msg.difficulty, let diff = Difficulty(rawValue: d) {
+                    difficulty = diff
+                }
+                let byId = Dictionary(pack.decks.flatMap { $0.words }.map { ($0.id, $0) },
+                                      uniquingKeysWith: { first, _ in first })
+                var laid: [SoloMemoryCard] = []
+                for (id, kind) in zip(ids, kinds) {
+                    guard let word = byId[id] else { return }
+                    laid.append(SoloMemoryCard(word: word,
+                                               kind: kind == "picture" ? .picture : .word))
+                }
+                dealGen += 1
+                cards = laid
+                flipped = []
+                lock = false
+                moves = 0
+                pairs = 0
+                hostPairs = 0
+                guestPairs = 0
+                hostTurn = true
+                startedAt = Date()
+                finishedAt = nil
+                finished = false
+                xpPaid = 0
+                isNewBest = false
+            case "flip":
+                guard let index = msg.index, cards.indices.contains(index),
+                      !myTurn else { return }
+                applyFlip(index: index)
+            case "redeal":
+                // Guest asked for a new game; host deals it.
+                guard sharePlay.isInitiator else { return }
+                if let d = msg.difficulty, let diff = Difficulty(rawValue: d) {
+                    difficulty = diff
+                }
+                deal()
+            default:
+                break
+            }
+        }
+        sharePlay.listen()
     }
 
     private func deal() {
+        // SharePlay guest never deals locally — ask the host, whose
+        // deck both phones then share card for card.
+        if sharePlay.isConnected && !sharePlay.isInitiator {
+            sharePlay.send(MemorySharePlayMessage(kind: "redeal", sender: "guest",
+                                                  difficulty: difficulty.rawValue))
+            return
+        }
         dealGen += 1
         // One-time migration: the old single best was always the
         // 8-pair (Medium) best — carry it into the Medium store so
@@ -277,17 +392,38 @@ struct MemoryMatchSoloView: View {
         lock = false
         moves = 0
         pairs = 0
+        hostPairs = 0
+        guestPairs = 0
+        hostTurn = true
         startedAt = Date()
         finishedAt = nil
         finished = false
         xpPaid = 0
         isNewBest = false
+        if sharePlay.isConnected {
+            sharePlay.send(MemorySharePlayMessage(
+                kind: "deal", sender: "host", difficulty: difficulty.rawValue,
+                wordIds: cards.map { $0.word.id },
+                kinds: cards.map { $0.kind == .picture ? "picture" : "word" }))
+        }
     }
 
     private func flip(_ card: SoloMemoryCard) {
+        guard myTurn, !lock, !card.matched, !card.flipped, !finished else { return }
+        guard let index = cards.firstIndex(where: { $0.id == card.id }) else { return }
+        if sharePlay.isConnected {
+            sharePlay.send(MemorySharePlayMessage(
+                kind: "flip", sender: sharePlay.isInitiator ? "host" : "guest",
+                index: index))
+        }
+        applyFlip(index: index)
+    }
+
+    private func applyFlip(index: Int) {
+        guard cards.indices.contains(index) else { return }
+        let card = cards[index]
         guard !lock, !card.matched, !card.flipped, !finished else { return }
         DuelAudio.play(audioUrl: card.word.audioUrl)
-        guard let index = cards.firstIndex(where: { $0.id == card.id }) else { return }
         cards[index].flipped = true
         flipped.append(index)
         guard flipped.count == 2 else { return }
@@ -298,6 +434,9 @@ struct MemoryMatchSoloView: View {
             cards[flipped[0]].matched = true
             cards[flipped[1]].matched = true
             pairs += 1
+            if sharePlay.isConnected {
+                if hostTurn { hostPairs += 1 } else { guestPairs += 1 }
+            }
             flipped = []
             // Ding on a match (2026-12-03, Som) — the same QuizDing
             // the main quizzes and the Places Quiz play.
@@ -319,6 +458,7 @@ struct MemoryMatchSoloView: View {
                 cards[pair[1]].flipped = false
                 flipped = []
                 lock = false
+                if sharePlay.isConnected { hostTurn.toggle() }
             }
         }
     }
@@ -326,6 +466,9 @@ struct MemoryMatchSoloView: View {
     private func finish() {
         finishedAt = Date()
         finished = true
+        // SharePlay is just for fun with family: no XP, no best —
+        // nobody farms the board with a grandparent as opponent.
+        guard !sharePlay.isConnected else { xpPaid = 0; return }
         // Sharp = pairs + 3 moves or fewer (website rule). Best =
         // fewest moves, kept PER difficulty.
         let sharp = moves <= difficulty.pairs + 3

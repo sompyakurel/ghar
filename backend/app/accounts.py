@@ -2096,8 +2096,9 @@ def run_streak_reminders(body: StreakReminderIn, request: Request):
     now_et = datetime.now(_EASTERN)
     today = now_et.strftime("%Y-%m-%d")
     yesterday = (now_et - timedelta(days=1)).strftime("%Y-%m-%d")
-    if not body.force and now_et.hour != 19:
-        return {"ok": True, "skipped": "not 7pm ET", "hour": now_et.hour}
+    if not body.force and not (19 <= now_et.hour < 23):
+        return {"ok": True, "skipped": "outside 7-11pm ET window",
+                "hour": now_et.hour}
     conn = _db()
     try:
         rows = conn.execute(
@@ -2157,6 +2158,49 @@ def run_streak_reminders(body: StreakReminderIn, request: Request):
                 "no_token": no_token, "errors": errors}
     finally:
         conn.close()
+
+
+def start_streak_reminder_thread() -> None:
+    """Fire streak reminders from inside the always-on backend.
+
+    GitHub Actions scheduled runs proved 4-14 hours late (Dec 12
+    check), and the endpoint's evening gate rejected every one, so
+    no reminder ever sent. This thread checks every minute and runs
+    the same send path once per evening from 19:07 ET, with
+    same-evening catch-up if the machine restarts after 19:07.
+    reminder_log still dedups per child per day, so the GitHub cron
+    and this thread can never double-send.
+    """
+    import threading
+
+    def _loop() -> None:
+        from datetime import datetime
+        last_fired_day = ""
+        while True:
+            try:
+                now_et = datetime.now(_EASTERN)
+                today = now_et.strftime("%Y-%m-%d")
+                if (last_fired_day != today
+                        and (now_et.hour, now_et.minute) >= (19, 7)
+                        and now_et.hour < 23):
+                    last_fired_day = today
+                    # Reuse the endpoint body with a synthetic request
+                    # whose secret check passes via the env secret.
+                    secret = os.environ.get("STREAK_CRON_SECRET", "")
+                    if secret:
+                        class _Req:
+                            headers = {"x-cron-secret": secret}
+                        result = run_streak_reminders(
+                            StreakReminderIn(force=False), _Req())  # type: ignore[arg-type]
+                        print(f"[streak-reminders] {result}")
+                    else:
+                        print("[streak-reminders] STREAK_CRON_SECRET unset, skipped")
+            except Exception as e:  # never let the thread die
+                print(f"[streak-reminders] error: {type(e).__name__}: {e}")
+            time.sleep(60)
+
+    threading.Thread(target=_loop, daemon=True,
+                     name="streak-reminders").start()
 
 
 class MapIn(BaseModel):

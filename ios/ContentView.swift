@@ -2065,6 +2065,10 @@ struct ContentView: View {
                         ChessSoloView(pack: pack)
                     case .baghChal:
                         BaghChalView()
+                    case .memory:
+                        MemoryMatchSoloView(pack: pack)
+                    case .balloon:
+                        BalloonPopView(words: pack.decks.flatMap { $0.words })
                     }
                 }
                 // Dog & Golden Ball celebrations: check whenever completed OR

@@ -156,6 +156,13 @@ struct BalloonPopView: View {
     @State private var combo = 0
     @State private var comboBanner: String?
     @State private var penaltyGen = 0
+    // SharePlay race: host picks targets/balloons and runs the clock;
+    // first phone to pop the target scores. Solo untouched offline.
+    @ObservedObject private var sharePlay = BalloonSharePlayManager.shared
+    @State private var hostScore = 0
+    @State private var guestScore = 0
+    private var myScore: Int { sharePlay.isInitiator ? hostScore : guestScore }
+    private var theirScore: Int { sharePlay.isInitiator ? guestScore : hostScore }
 
     private static let imageCache = NSCache<NSString, UIImage>()
 
@@ -198,8 +205,92 @@ struct BalloonPopView: View {
                     Button("Close") { stopTimers(); audioPlayer?.pause(); dismiss() }
                 }
             }
-            .onDisappear { stopTimers(); audioPlayer?.pause() }
+            .onDisappear { stopTimers(); audioPlayer?.pause(); sharePlay.teardown() }
         }
+        .onAppear { wireSharePlay() }
+    }
+
+    private func wireSharePlay() {
+        sharePlay.isGameVisible = true
+        sharePlay.onRemoteMessage = { msg in
+            switch msg.kind {
+            case "start":
+                if sharePlay.isInitiator { startGame() }
+            case "round":
+                guard !sharePlay.isInitiator,
+                      let targetId = msg.targetId,
+                      let ids = msg.balloonWordIds else { return }
+                let byId = Dictionary(playable.map { ($0.id, $0) },
+                                      uniquingKeysWith: { first, _ in first })
+                guard let t = byId[targetId] else { return }
+                hostScore = msg.hostScore ?? hostScore
+                guestScore = msg.guestScore ?? guestScore
+                if let tl = msg.timeLeft { timeLeft = tl }
+                target = t
+                targetMissed = false
+                secondsSinceTarget = 0
+                balloons = ids.compactMap { byId[$0] }.map {
+                    PopBalloon(word: $0, x: Double.random(in: 0.12...0.88),
+                               y: Double.random(in: 0.15...0.95),
+                               speed: Double.random(in: 0.10...0.20),
+                               color: balloonColors.randomElement()!)
+                }
+                if phase != .playing {
+                    phase = .playing
+                    startTimers()
+                }
+                playTarget()
+            case "pop":
+                // Guest popped the target first; host validates + scores.
+                guard sharePlay.isInitiator, phase == .playing,
+                      msg.targetId == target?.id else { return }
+                guestScore += 1
+                score = hostScore
+                PopSound.play()
+                nextRound()
+            case "penalty":
+                guard sharePlay.isInitiator, phase == .playing else { return }
+                timeLeft = max(0, timeLeft - 3)
+                broadcastTime()
+                if timeLeft <= 0 { endGame() }
+            case "time":
+                if !sharePlay.isInitiator, let tl = msg.timeLeft { timeLeft = tl }
+            case "end":
+                guard !sharePlay.isInitiator else { return }
+                hostScore = msg.hostScore ?? hostScore
+                guestScore = msg.guestScore ?? guestScore
+                stopTimers()
+                audioPlayer?.pause()
+                phase = .done
+                WinFanfare.play()
+            default:
+                break
+            }
+        }
+        sharePlay.listen()
+    }
+
+    private func broadcastRound() {
+        guard sharePlay.isConnected, sharePlay.isInitiator, let t = target else { return }
+        sharePlay.send(BalloonSharePlayMessage(
+            kind: "round", sender: "host", targetId: t.id,
+            balloonWordIds: balloons.map { $0.word.id },
+            hostScore: hostScore, guestScore: guestScore, timeLeft: timeLeft))
+    }
+
+    private func broadcastTime() {
+        guard sharePlay.isConnected, sharePlay.isInitiator else { return }
+        sharePlay.send(BalloonSharePlayMessage(
+            kind: "time", sender: "host", hostScore: hostScore,
+            guestScore: guestScore, timeLeft: timeLeft))
+    }
+
+    /// Host: fresh target + balloon set for both phones.
+    private func nextRound() {
+        balloons = []
+        for _ in 0..<4 { spawnBalloon(initial: true) }
+        newTarget()
+        broadcastRound()
     }
 
     // MARK: - Screens
@@ -232,6 +323,22 @@ struct BalloonPopView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .font(.title3)
+            Button {
+                if sharePlay.isConnected { sharePlay.leave() }
+                else { sharePlay.startSharePlay() }
+            } label: {
+                Label(sharePlay.isConnected ? "Live on FaceTime" : "Race on FaceTime",
+                      systemImage: sharePlay.isConnected ? "video.fill" : "shareplay")
+            }
+            .buttonStyle(.bordered)
+            .tint(sharePlay.isConnected ? .green : .blue)
+            if let spMsg = sharePlay.infoMessage {
+                Text(spMsg)
+                    .font(.caption2)
+                    .foregroundStyle(sharePlay.isConnected ? .green : .secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+            }
         }
         .padding()
     }
@@ -275,7 +382,7 @@ struct BalloonPopView: View {
 
     private var hudRow: some View {
         HStack {
-            Text("🎈 \(score)")
+            Text(sharePlay.isConnected ? "🎈 You \(myScore) · Them \(theirScore)" : "🎈 \(score)")
                 .font(.title2).bold()
             Spacer()
             if let t = target {
@@ -309,7 +416,11 @@ struct BalloonPopView: View {
         VStack(spacing: 16) {
             Text("⏰ Time's up!")
                 .font(.largeTitle).bold()
-            Text("🎈 \(score) pops")
+            Text(sharePlay.isConnected
+                 ? (myScore > theirScore ? "🏆 You win \(myScore)–\(theirScore)!"
+                    : myScore < theirScore ? "🎈 They win \(theirScore)–\(myScore)!"
+                    : "🤝 Tie \(myScore)–\(theirScore)!")
+                 : "🎈 \(score) pops")
                 .font(.title)
             if score >= bestScore && score > 0 {
                 Text("New best! 🏆")
@@ -320,9 +431,11 @@ struct BalloonPopView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
-            Text("+\(xpEarned) XP")
-                .font(.headline)
-                .foregroundStyle(.green)
+            if !sharePlay.isConnected {
+                Text("+\(xpEarned) XP")
+                    .font(.headline)
+                    .foregroundStyle(.green)
+            }
             HStack(spacing: 16) {
                 Button("Play again") { startGame() }
                     .buttonStyle(.borderedProminent)
@@ -405,7 +518,13 @@ struct BalloonPopView: View {
 
     private func startGame() {
         guard !playable.isEmpty else { return }
+        if sharePlay.isConnected && !sharePlay.isInitiator {
+            sharePlay.send(BalloonSharePlayMessage(kind: "start", sender: "guest"))
+            return
+        }
         score = 0
+        hostScore = 0
+        guestScore = 0
         xpEarned = 0
         combo = 0
         comboBanner = nil
@@ -413,7 +532,8 @@ struct BalloonPopView: View {
         // (A started game counts toward the 3, so quitting mid-game
         // doesn't let the cap be dodged.) The slot is claimed in
         // SoloGameRewards, so the web sees this game as used too.
-        gamePaid = SoloGameRewards.claimPaidGame(game: "balloon", maxPaidGames: maxPaidPerDay)
+        gamePaid = sharePlay.isConnected ? false
+            : SoloGameRewards.claimPaidGame(game: "balloon", maxPaidGames: maxPaidPerDay)
         timeLeft = roundSeconds
         particles = []
         balloons = []
@@ -421,16 +541,24 @@ struct BalloonPopView: View {
         phase = .playing
         startTimers()
         newTarget()
+        broadcastRound()
     }
 
     private func endGame() {
         stopTimers()
         audioPlayer?.pause()
-        if score > bestScore { bestScore = score }
+        if sharePlay.isConnected && sharePlay.isInitiator {
+            sharePlay.send(BalloonSharePlayMessage(
+                kind: "end", sender: "host", hostScore: hostScore,
+                guestScore: guestScore, timeLeft: 0))
+        }
+        if !sharePlay.isConnected && score > bestScore { bestScore = score }
         // Record the per-pop XP against the shared daily cap, so the
         // web sees what this game paid (audit #7). The XP is already
         // in totalXP (added per pop); recordXP only updates the cap.
-        SoloGameRewards.recordXP(game: "balloon", xp: xpEarned)
+        if !sharePlay.isConnected {
+            SoloGameRewards.recordXP(game: "balloon", xp: xpEarned)
+        }
         phase = .done
         WinFanfare.play()
     }
@@ -495,6 +623,15 @@ struct BalloonPopView: View {
         guard phase == .playing, let t = target else { return }
         guard let i = balloons.firstIndex(where: { $0.id == balloon.id }) else { return }
         if balloon.word.id == t.id {
+            if sharePlay.isConnected && !sharePlay.isInitiator {
+                // Guest: host validates and scores; round broadcast
+                // replaces the balloons on both phones.
+                PopSound.play()
+                balloons.remove(at: i)
+                sharePlay.send(BalloonSharePlayMessage(
+                    kind: "pop", sender: "guest", targetId: t.id))
+                return
+            }
             // POP!
             popBalloon(at: i)
         } else {
@@ -503,7 +640,12 @@ struct BalloonPopView: View {
             targetMissed = true
             combo = 0
             QuizMissed.noteMiss(t.id)
-            timeLeft = max(0, timeLeft - 3)
+            if sharePlay.isConnected && !sharePlay.isInitiator {
+                sharePlay.send(BalloonSharePlayMessage(kind: "penalty", sender: "guest"))
+            } else {
+                timeLeft = max(0, timeLeft - 3)
+                broadcastTime()
+            }
             penaltyFlash = true
             penaltyGen += 1
             let pGen = penaltyGen
@@ -536,6 +678,7 @@ struct BalloonPopView: View {
             ))
         }
         score += 1
+        if sharePlay.isConnected { hostScore = score }
         if !targetMissed {
             combo += 1
             QuizMissed.noteMastered(balloon.word.id)
@@ -556,8 +699,12 @@ struct BalloonPopView: View {
         xpEarned += xp
         totalXP += xp
         balloons.remove(at: i)
-        spawnBalloon(initial: false)
-        newTarget()
+        if sharePlay.isConnected {
+            nextRound()
+        } else {
+            spawnBalloon(initial: false)
+            newTarget()
+        }
     }
 
     // MARK: - Timers
@@ -567,7 +714,17 @@ struct BalloonPopView: View {
         // Smooth 60fps balloon & particle motion (cached UIImages + no drawingGroup).
         tickTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { _ in tick() }
         secondTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
+            if sharePlay.isConnected && !sharePlay.isInitiator {
+                // Host clock is authoritative; guest only repeats audio.
+                secondsSinceTarget += 1
+                if secondsSinceTarget >= 6 {
+                    secondsSinceTarget = 0
+                    playTarget()
+                }
+                return
+            }
             timeLeft -= 1
+            broadcastTime()
             // Haven't popped it? The word repeats itself every 6 seconds
             // until you get it — no getting stuck.
             secondsSinceTarget += 1
@@ -591,9 +748,18 @@ struct BalloonPopView: View {
         for i in balloons.indices {
             balloons[i].y -= balloons[i].speed * dt
         }
-        balloons.removeAll(where: { $0.y < -0.25 })
-        while balloons.count < 4 { spawnBalloon(initial: false) }
-        ensureTargetVisible()
+        if sharePlay.isConnected {
+            // Keep the shared set: escaped balloons re-enter with
+            // the same word so both phones keep the same choices.
+            for i in balloons.indices where balloons[i].y < -0.25 {
+                balloons[i].y = 1.15
+                balloons[i].x = Double.random(in: 0.12...0.88)
+            }
+        } else {
+            balloons.removeAll(where: { $0.y < -0.25 })
+            while balloons.count < 4 { spawnBalloon(initial: false) }
+            ensureTargetVisible()
+        }
         // fly particles
         for i in particles.indices {
             particles[i].x += particles[i].vx * dt

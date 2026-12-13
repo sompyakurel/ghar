@@ -108,6 +108,15 @@ try:
 except Exception as _e:  # pragma: no cover
     print(f"[digest] thread not started: {_e}")
 
+# 7:07 PM Eastern streak reminders (app/accounts.py). In-process
+# because GitHub Actions scheduled runs arrive hours late and the
+# endpoint's evening gate rejected every one (Dec 12, 2026).
+try:
+    from .accounts import start_streak_reminder_thread
+    start_streak_reminder_thread()
+except Exception as _e:  # pragma: no cover
+    print(f"[streak-reminders] thread not started: {_e}")
+
 # Porch board (Memory Wall / Who's Here) file hosting.
 # The board driver uploads a GIF (phone/TV) and an MP4 (Echo Show via
 # Voice Monkey) each time a family member is recognised. These need a

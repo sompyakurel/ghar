@@ -571,7 +571,11 @@ struct ChessSoloView: View {
         guard !isFinished, !aiThinking else { return }
         // 2-player: either colour may move on its turn. Vs the
         // computer: only White (you) — Black is the computer.
-        let myTurn = twoPlayer ? true : position.turn == .white
+        // SharePlay: host is White, guest is Black — your phone can
+        // only move your own colour. Local 2-player: either colour.
+        let myTurn = sharePlay.isConnected
+            ? position.turn == (sharePlay.isInitiator ? .white : .black)
+            : (twoPlayer ? true : position.turn == .white)
         guard myTurn else { return }
         // Tapped one of the highlighted destinations: move there.
         // (selected is only checked, not read — the move comes from
@@ -618,7 +622,8 @@ struct ChessSoloView: View {
         legalTargets = []
         if wasCapture { music.sfxCapture() } else { music.sfxMove() }
         if sharePlay.isConnected {
-            sharePlay.sendPosition(fen: position.fen())
+            sharePlay.sendPosition(fen: position.fen(),
+                                   sender: sharePlay.isInitiator ? "white" : "black")
         }
         checkEnd()
         if !isFinished && position.isInCheck(position.turn) {

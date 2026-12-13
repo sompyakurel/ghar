@@ -31,10 +31,16 @@ struct BaghChalSharePlayActivity: GroupActivity {
 struct ChessSharePlayMessage: Codable {
     let fen: String
     let isReset: Bool
+    /// "white" | "black" — who made the move. Optional so older
+    /// builds' messages still decode during the transition.
+    var sender: String? = nil
 }
 
 struct BaghChalSharePlayMessage: Codable {
     let kind: String // "place" | "move" | "pass" | "reset"
+    /// "goats" | "tigers" — who made the move. Optional so older
+    /// builds' messages still decode during the transition.
+    var sender: String? = nil
     let r1: Int
     let c1: Int
     let r2: Int
@@ -56,6 +62,8 @@ final class SharePlayRouter: ObservableObject {
     enum Route: String, Identifiable {
         case chess
         case baghChal
+        case memory
+        case balloon
         var id: String { rawValue }
     }
 
@@ -66,6 +74,8 @@ final class SharePlayRouter: ObservableObject {
     func start() {
         ChessSharePlayManager.shared.listen()
         BaghChalSharePlayManager.shared.listen()
+        MemorySharePlayManager.shared.listen()
+        BalloonSharePlayManager.shared.listen()
     }
 }
 
@@ -77,6 +87,11 @@ final class ChessSharePlayManager: ObservableObject {
 
     @Published var isConnected = false
     @Published var infoMessage: String?
+    /// True on the phone that tapped FaceTime SharePlay (the host).
+    /// Host plays the first side (White / Goats); the guest who taps
+    /// Join plays the other. This is what stops either phone moving
+    /// both sides.
+    @Published var isInitiator = false
 
     private var session: GroupSession<ChessSharePlayActivity>?
     private var messenger: GroupSessionMessenger?
@@ -115,22 +130,25 @@ final class ChessSharePlayManager: ObservableObject {
             infoMessage = "Start a FaceTime call with family first, then tap FaceTime SharePlay to play together live!"
             return
         }
+        isInitiator = true
         Task {
             do {
                 _ = try await ChessSharePlayActivity().activate()
             } catch {
+                isInitiator = false
                 infoMessage = "Couldn't start SharePlay right now. Make sure you're on FaceTime."
             }
         }
     }
 
-    func sendPosition(fen: String, isReset: Bool = false) {
+    func sendPosition(fen: String, isReset: Bool = false, sender: String? = nil) {
         guard let messenger else { return }
-        let msg = ChessSharePlayMessage(fen: fen, isReset: isReset)
+        let msg = ChessSharePlayMessage(fen: fen, isReset: isReset, sender: sender)
         Task { try? await messenger.send(msg) }
     }
 
-    func leave() {
+    func leave(keepInitiator: Bool = false) {
+        if !keepInitiator { isInitiator = false }
         receiveTask?.cancel()
         receiveTask = nil
         stateTask?.cancel()
@@ -154,7 +172,7 @@ final class ChessSharePlayManager: ObservableObject {
     }
 
     private func configure(_ newSession: GroupSession<ChessSharePlayActivity>) {
-        leave()
+        leave(keepInitiator: true)
         session = newSession
         if !isGameVisible {
             SharePlayRouter.shared.route = .chess
@@ -171,7 +189,9 @@ final class ChessSharePlayManager: ObservableObject {
                 switch state {
                 case .joined:
                     self.isConnected = true
-                    self.infoMessage = "📹 Connected on FaceTime SharePlay!"
+                    self.infoMessage = self.isInitiator
+                        ? "📹 Connected! You are White ⚪"
+                        : "📹 Connected! You are Black ⚫"
                 case .invalidated:
                     self.leave()
                     self.infoMessage = "SharePlay session ended."
@@ -205,6 +225,11 @@ final class BaghChalSharePlayManager: ObservableObject {
 
     @Published var isConnected = false
     @Published var infoMessage: String?
+    /// True on the phone that tapped FaceTime SharePlay (the host).
+    /// Host plays the first side (White / Goats); the guest who taps
+    /// Join plays the other. This is what stops either phone moving
+    /// both sides.
+    @Published var isInitiator = false
 
     private var session: GroupSession<BaghChalSharePlayActivity>?
     private var messenger: GroupSessionMessenger?
@@ -241,10 +266,12 @@ final class BaghChalSharePlayManager: ObservableObject {
             infoMessage = "Start a FaceTime call with family first, then tap FaceTime SharePlay to play Bagh-Chal live!"
             return
         }
+        isInitiator = true
         Task {
             do {
                 _ = try await BaghChalSharePlayActivity().activate()
             } catch {
+                isInitiator = false
                 infoMessage = "Couldn't start SharePlay right now. Make sure you're on FaceTime."
             }
         }
@@ -255,7 +282,8 @@ final class BaghChalSharePlayManager: ObservableObject {
         Task { try? await messenger.send(msg) }
     }
 
-    func leave() {
+    func leave(keepInitiator: Bool = false) {
+        if !keepInitiator { isInitiator = false }
         receiveTask?.cancel()
         receiveTask = nil
         stateTask?.cancel()
@@ -277,7 +305,7 @@ final class BaghChalSharePlayManager: ObservableObject {
     }
 
     private func configure(_ newSession: GroupSession<BaghChalSharePlayActivity>) {
-        leave()
+        leave(keepInitiator: true)
         session = newSession
         if !isGameVisible {
             SharePlayRouter.shared.route = .baghChal
@@ -292,7 +320,9 @@ final class BaghChalSharePlayManager: ObservableObject {
                 switch state {
                 case .joined:
                     self.isConnected = true
-                    self.infoMessage = "📹 Connected on FaceTime SharePlay!"
+                    self.infoMessage = self.isInitiator
+                        ? "📹 Connected! You are the Goats 🐐"
+                        : "📹 Connected! You are the Tigers 🐯"
                 case .invalidated:
                     self.leave()
                     self.infoMessage = "SharePlay session ended."
@@ -311,6 +341,297 @@ final class BaghChalSharePlayManager: ObservableObject {
                     // Bagh-Chal moves are sequential, so keep every
                     // early message in order until the view appears.
                     pendingRemoteMessages.append(msg)
+                }
+            }
+        }
+        newSession.join()
+    }
+}
+
+// MARK: - Memory Match SharePlay
+
+struct MemorySharePlayActivity: GroupActivity {
+    static let activityIdentifier = "com.sompyakurel.Ghar.shareplay.memory"
+
+    var metadata: GroupActivityMetadata {
+        var meta = GroupActivityMetadata()
+        meta.title = "Ghar Memory Match"
+        meta.subtitle = "Match picture to word together over FaceTime"
+        meta.type = .generic
+        return meta
+    }
+}
+
+struct MemorySharePlayMessage: Codable {
+    let kind: String // "deal" | "flip" | "redeal"
+    var sender: String? = nil // "host" | "guest"
+    var difficulty: String? = nil
+    var wordIds: [String]? = nil
+    var kinds: [String]? = nil // "picture" | "word", parallel to wordIds
+    var index: Int? = nil
+}
+
+@MainActor
+final class MemorySharePlayManager: ObservableObject {
+    static let shared = MemorySharePlayManager()
+
+    @Published var isConnected = false
+    @Published var infoMessage: String?
+    @Published var isInitiator = false
+
+    private var session: GroupSession<MemorySharePlayActivity>?
+    private var messenger: GroupSessionMessenger?
+    private var sessionTask: Task<Void, Never>?
+    private var receiveTask: Task<Void, Never>?
+    private var stateTask: Task<Void, Never>?
+    private let groupState = GroupStateObserver()
+
+    var isGameVisible = false
+    private var pendingMessages: [MemorySharePlayMessage] = []
+
+    var onRemoteMessage: ((MemorySharePlayMessage) -> Void)? {
+        didSet {
+            guard let handler = onRemoteMessage, !pendingMessages.isEmpty else { return }
+            let queued = pendingMessages
+            pendingMessages = []
+            for msg in queued { handler(msg) }
+        }
+    }
+
+    func listen() {
+        guard sessionTask == nil else { return }
+        sessionTask = Task {
+            for await newSession in MemorySharePlayActivity.sessions() {
+                configure(newSession)
+            }
+        }
+    }
+
+    func startSharePlay() {
+        infoMessage = nil
+        guard groupState.isEligibleForGroupSession else {
+            infoMessage = "Start a FaceTime call with family first, then tap FaceTime SharePlay to play Memory Match live!"
+            return
+        }
+        isInitiator = true
+        Task {
+            do {
+                _ = try await MemorySharePlayActivity().activate()
+            } catch {
+                isInitiator = false
+                infoMessage = "Couldn't start SharePlay right now. Make sure you're on FaceTime."
+            }
+        }
+    }
+
+    func send(_ msg: MemorySharePlayMessage) {
+        guard let messenger else { return }
+        Task { try? await messenger.send(msg) }
+    }
+
+    func leave(keepInitiator: Bool = false) {
+        if !keepInitiator { isInitiator = false }
+        receiveTask?.cancel()
+        receiveTask = nil
+        stateTask?.cancel()
+        stateTask = nil
+        session?.leave()
+        session = nil
+        messenger = nil
+        pendingMessages = []
+        isConnected = false
+        if !isGameVisible && SharePlayRouter.shared.route == .memory {
+            SharePlayRouter.shared.route = nil
+        }
+    }
+
+    func teardown() {
+        isGameVisible = false
+        onRemoteMessage = nil
+        leave()
+    }
+
+    private func configure(_ newSession: GroupSession<MemorySharePlayActivity>) {
+        leave(keepInitiator: true)
+        session = newSession
+        if !isGameVisible {
+            SharePlayRouter.shared.route = .memory
+        }
+        let m = GroupSessionMessenger(session: newSession)
+        messenger = m
+        infoMessage = "Joining FaceTime SharePlay…"
+
+        stateTask = Task { [weak self] in
+            for await state in newSession.$state.values {
+                guard let self, !Task.isCancelled else { return }
+                switch state {
+                case .joined:
+                    self.isConnected = true
+                    self.infoMessage = self.isInitiator
+                        ? "📹 Connected! You deal and go first"
+                        : "📹 Connected! Host deals and goes first"
+                case .invalidated:
+                    self.leave()
+                    self.infoMessage = "SharePlay session ended."
+                    return
+                default:
+                    break
+                }
+            }
+        }
+
+        receiveTask = Task {
+            for await (msg, _) in m.messages(of: MemorySharePlayMessage.self) {
+                if let handler = onRemoteMessage {
+                    handler(msg)
+                } else {
+                    pendingMessages.append(msg)
+                }
+            }
+        }
+        newSession.join()
+    }
+}
+
+// MARK: - Balloon Pop SharePlay
+
+struct BalloonSharePlayActivity: GroupActivity {
+    static let activityIdentifier = "com.sompyakurel.Ghar.shareplay.balloon"
+
+    var metadata: GroupActivityMetadata {
+        var meta = GroupActivityMetadata()
+        meta.title = "Ghar Balloon Pop"
+        meta.subtitle = "Race to pop the right balloon over FaceTime"
+        meta.type = .generic
+        return meta
+    }
+}
+
+/// Host-authoritative race: host picks each target + balloon set and
+/// runs the clock; either phone popping the target scores the point.
+struct BalloonSharePlayMessage: Codable {
+    let kind: String // "round" | "pop" | "penalty" | "time" | "end" | "start"
+    var sender: String? = nil // "host" | "guest"
+    var targetId: String? = nil
+    var balloonWordIds: [String]? = nil
+    var hostScore: Int? = nil
+    var guestScore: Int? = nil
+    var timeLeft: Int? = nil
+}
+
+@MainActor
+final class BalloonSharePlayManager: ObservableObject {
+    static let shared = BalloonSharePlayManager()
+
+    @Published var isConnected = false
+    @Published var infoMessage: String?
+    @Published var isInitiator = false
+
+    private var session: GroupSession<BalloonSharePlayActivity>?
+    private var messenger: GroupSessionMessenger?
+    private var sessionTask: Task<Void, Never>?
+    private var receiveTask: Task<Void, Never>?
+    private var stateTask: Task<Void, Never>?
+    private let groupState = GroupStateObserver()
+
+    var isGameVisible = false
+    private var pendingMessages: [BalloonSharePlayMessage] = []
+
+    var onRemoteMessage: ((BalloonSharePlayMessage) -> Void)? {
+        didSet {
+            guard let handler = onRemoteMessage, !pendingMessages.isEmpty else { return }
+            let queued = pendingMessages
+            pendingMessages = []
+            for msg in queued { handler(msg) }
+        }
+    }
+
+    func listen() {
+        guard sessionTask == nil else { return }
+        sessionTask = Task {
+            for await newSession in BalloonSharePlayActivity.sessions() {
+                configure(newSession)
+            }
+        }
+    }
+
+    func startSharePlay() {
+        infoMessage = nil
+        guard groupState.isEligibleForGroupSession else {
+            infoMessage = "Start a FaceTime call with family first, then tap FaceTime SharePlay to race Balloon Pop live!"
+            return
+        }
+        isInitiator = true
+        Task {
+            do {
+                _ = try await BalloonSharePlayActivity().activate()
+            } catch {
+                isInitiator = false
+                infoMessage = "Couldn't start SharePlay right now. Make sure you're on FaceTime."
+            }
+        }
+    }
+
+    func send(_ msg: BalloonSharePlayMessage) {
+        guard let messenger else { return }
+        Task { try? await messenger.send(msg) }
+    }
+
+    func leave(keepInitiator: Bool = false) {
+        if !keepInitiator { isInitiator = false }
+        receiveTask?.cancel()
+        receiveTask = nil
+        stateTask?.cancel()
+        stateTask = nil
+        session?.leave()
+        session = nil
+        messenger = nil
+        pendingMessages = []
+        isConnected = false
+        if !isGameVisible && SharePlayRouter.shared.route == .balloon {
+            SharePlayRouter.shared.route = nil
+        }
+    }
+
+    func teardown() {
+        isGameVisible = false
+        onRemoteMessage = nil
+        leave()
+    }
+
+    private func configure(_ newSession: GroupSession<BalloonSharePlayActivity>) {
+        leave(keepInitiator: true)
+        session = newSession
+        if !isGameVisible {
+            SharePlayRouter.shared.route = .balloon
+        }
+        let m = GroupSessionMessenger(session: newSession)
+        messenger = m
+        infoMessage = "Joining FaceTime SharePlay…"
+
+        stateTask = Task { [weak self] in
+            for await state in newSession.$state.values {
+                guard let self, !Task.isCancelled else { return }
+                switch state {
+                case .joined:
+                    self.isConnected = true
+                    self.infoMessage = "📹 Connected! First to pop the right balloon scores"
+                case .invalidated:
+                    self.leave()
+                    self.infoMessage = "SharePlay session ended."
+                    return
+                default:
+                    break
+                }
+            }
+        }
+
+        receiveTask = Task {
+            for await (msg, _) in m.messages(of: BalloonSharePlayMessage.self) {
+                if let handler = onRemoteMessage {
+                    handler(msg)
+                } else {
+                    pendingMessages.append(msg)
                 }
             }
         }

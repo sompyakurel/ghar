@@ -316,7 +316,11 @@ struct BaghChalView: View {
                     if twoPlayer {
                         // Big, unmissable turn banner for pass-and-play:
                         // green for goats, orange for tigers.
-                        Text(engine.goatTurn ? "🐐 GOATS' TURN" : "🐯 TIGERS' TURN")
+                        Text(sharePlay.isConnected
+                             ? (engine.goatTurn == sharePlay.isInitiator
+                                ? (engine.goatTurn ? "🐐 YOUR TURN" : "🐯 YOUR TURN")
+                                : (engine.goatTurn ? "🐐 Goats are thinking…" : "🐯 Tigers are thinking…"))
+                             : (engine.goatTurn ? "🐐 GOATS' TURN" : "🐯 TIGERS' TURN"))
                             .font(.title2.bold())
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
@@ -372,6 +376,10 @@ struct BaghChalView: View {
                 twoPlayer = true
                 startGame(broadcast: false)
             }
+            // Reject a move claimed by the wrong side (older builds
+            // could move both). Nil sender = old build, accept.
+            if let sender = msg.sender,
+               sender != (engine.goatTurn ? "goats" : "tigers") { return }
             twoPlayer = true
             gameGeneration += 1
             tigerThinking = false
@@ -830,6 +838,9 @@ struct BaghChalView: View {
 
     private func tapPoint(_ p: BaghPoint) {
         guard phase == .playing, !tigerThinking, result == .playing else { return }
+        // SharePlay: host is Goats, guest is Tigers. Your phone can
+        // only move your own side, on your own turn.
+        if sharePlay.isConnected, engine.goatTurn != sharePlay.isInitiator { return }
         if engine.goatTurn {
             if engine.goatsInHand > 0 {
                 // Placement: any empty point.
@@ -837,7 +848,7 @@ struct BaghChalView: View {
                 hint = nil
                 engine.placeGoat(p)
                 if sharePlay.isConnected {
-                    sharePlay.send(BaghChalSharePlayMessage(kind: "place", r1: p.r, c1: p.c, r2: 0, c2: 0))
+                    sharePlay.send(BaghChalSharePlayMessage(kind: "place", sender: "goats", r1: p.r, c1: p.c, r2: 0, c2: 0))
                 }
                 afterGoatTurn()
                 return
@@ -852,7 +863,7 @@ struct BaghChalView: View {
                     hint = nil
                     engine.moveGoat(BaghGoatMove(src: s, dst: p))
                     if sharePlay.isConnected {
-                        sharePlay.send(BaghChalSharePlayMessage(kind: "move", r1: s.r, c1: s.c, r2: p.r, c2: p.c))
+                        sharePlay.send(BaghChalSharePlayMessage(kind: "move", sender: engine.goatTurn ? "tigers" : "goats", r1: s.r, c1: s.c, r2: p.r, c2: p.c))
                     }
                     selected = nil; dests = []
                     afterGoatTurn()
@@ -874,7 +885,7 @@ struct BaghChalView: View {
                 hint = nil
                 engine.moveTiger(m)
                 if sharePlay.isConnected {
-                    sharePlay.send(BaghChalSharePlayMessage(kind: "move", r1: s.r, c1: s.c, r2: p.r, c2: p.c))
+                    sharePlay.send(BaghChalSharePlayMessage(kind: "move", sender: engine.goatTurn ? "tigers" : "goats", r1: s.r, c1: s.c, r2: p.r, c2: p.c))
                 }
                 selected = nil; dests = []
                 music.setLevel(currentLevel())
